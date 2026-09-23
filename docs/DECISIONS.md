@@ -44,6 +44,12 @@ Running log of choices made while building. The spec (SPEC.md) says what the gam
 
 **UI: not three.js.** A text sim feels like a game through a single persistent screen, a visible clock, interruptions that arrive, paced narration and a diegetic frame (desk, phone, notebook), not 3D. Plan: add a JSON API beside the htmx pages and build the run screen as one "desk" view; 3D stays optional on top of that API.
 
+## 2026-09-24 — retrieval and the run screen
+
+**Retrieval is in-memory BM25 plus a link graph, no vector store.** Raman asked for "vector db or graph as needed" if it improves play. The problems were real: hard-coded keyword maps in `internal/llm` missed paraphrases, scenes came back in file order, and the narrator only saw the last four log entries. `kb/index.go` builds BM25 over facts, scenes and friction at load, expands one hop over links the content already has (`used_by`, `kb_topics`, friction process), and reads a new `aliases` record kind (`content/common/aliases.jsonl`) for words the content never uses ("accountant"). `internal/llm/memory.go` recalls up to five earlier log lines per turn (BM25 over the run's own log, plus named-NPC recall) under "EARLIER". No embeddings: players bring a chat endpoint that may have no embeddings API, and the corpus is ~100 records. `Bundle.Index` stays reserved for when that changes.
+
+**The run screen is a game, not a chat.** Raman rejected the phone/message-feed plan ("it's a GAME NOT A CHATBOT"). Three concepts were judged; the design is `docs/GAME_SCREEN.md` ("Four Watches"): a day is four watches that burn in real time, one move per watch in the player's own words, the model's latency is the watch fuse, a run line across the top is the storyline. The player may pause (explicit, server-side). Frontend is Preact + htm + signals vendored as ES modules, no build step; three.js was considered and rejected (nothing spatial).
+
 ## Open
 
 - Should plugins' LLM tools be able to inject text into the narrator's context (a "mentor" plugin)? Powerful; blurs "the game never tells you what to do".
