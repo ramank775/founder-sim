@@ -38,11 +38,12 @@ func (f *Fake) Complete(_ context.Context, req Request) (Response, error) {
 		}
 		out := map[string]any{
 			"narration": "You spend part of the day on: " + strings.TrimSpace(action) + ". (fake model)",
+			"headline":  "Fake narrator responds",
 			"slot_cost": 1,
 			"outcomes": []map[string]any{
-				{"weight": 0.6, "narration": "It goes roughly as planned."},
+				{"weight": 0.6, "narration": "It goes roughly as planned.", "headline": "It goes as planned"},
 				{"weight": 0.4, "narration": "It takes longer than you thought and someone calls mid-way.",
-					"deltas": []map[string]any{}},
+					"headline": "It takes longer than planned", "deltas": []map[string]any{}},
 			},
 			"todos":   []string{"Follow up on: " + strings.TrimSpace(action)},
 			"pending": []map[string]any{{"in_days": 2, "description": "Someone gets back to you about: " + strings.TrimSpace(action), "probability": 0.7}},

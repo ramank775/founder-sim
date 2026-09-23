@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,6 +27,17 @@ import (
 
 //go:embed templates/*.html
 var tmplFS embed.FS
+
+//go:embed static
+var staticFS embed.FS
+
+func init() {
+	// The OS mime.types file, if present, can map .js to something other
+	// than a JavaScript type; a module script only runs from one that says
+	// "javascript". Force it so /static/ is right on every platform.
+	mime.AddExtensionType(".js", "text/javascript; charset=utf-8")
+	mime.AddExtensionType(".mjs", "text/javascript; charset=utf-8")
+}
 
 type Server struct {
 	Auth   *auth.Auth
@@ -77,7 +90,14 @@ func (s *Server) routes() {
 	m.Handle("/bridge/", bridge.Handler(s.Hub, s.Game.Store))
 	m.HandleFunc("GET /new", s.withPlayer(s.newRun, true))
 	m.HandleFunc("POST /new", s.withPlayer(s.newRunSubmit, true))
-	m.HandleFunc("GET /run/{id}", s.withRun(s.runPage))
+	m.HandleFunc("GET /run/{id}", s.withRun(s.gamePage))
+	m.HandleFunc("GET /run/{id}/classic", s.withRun(s.runPage))
+	s.apiRoutes()
+	sub, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		panic(err) // the static/ directory is embedded at build time; this cannot fail
+	}
+	m.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(sub)))
 	m.HandleFunc("POST /run/{id}/act", s.withRun(s.act))
 	m.HandleFunc("POST /run/{id}/balance", s.withRun(s.balance))
 	m.HandleFunc("POST /run/{id}/pin", s.withRun(s.pin))
@@ -160,30 +180,9 @@ func (s *Server) settingsData(p *store.Player, msg string) map[string]any {
 	}
 }
 
-func commas(n int64) string {
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	s := strconv.FormatInt(n, 10)
-	// Indian grouping: last 3, then 2s.
-	if len(s) > 3 {
-		head, tail := s[:len(s)-3], s[len(s)-3:]
-		var parts []string
-		for len(head) > 2 {
-			parts = append([]string{head[len(head)-2:]}, parts...)
-			head = head[:len(head)-2]
-		}
-		if head != "" {
-			parts = append([]string{head}, parts...)
-		}
-		s = strings.Join(parts, ",") + "," + tail
-	}
-	if neg {
-		return "-" + s
-	}
-	return s
-}
+// commas is the Indian digit grouping; the engine owns the implementation
+// (engine.Rupees) since Look's stamped headline needs it too.
+func commas(n int64) string { return engine.Rupees(n) }
 
 // ---------- auth pages ----------
 
@@ -354,10 +353,24 @@ func lastN(l []engine.LogEntry, n int) []engine.LogEntry {
 }
 
 func (s *Server) runPage(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
-	if _, err := s.Game.Refresh(r.Context(), rec); err != nil {
-		log.Printf("refresh: %v", err)
+	// State (not Refresh) takes the service lock and skips catch-up while a
+	// move from the new screen is in flight: the world holds while a move is
+	// under way (docs/GAME_SCREEN.md §8), and this is the classic view's only
+	// unlocked read of the run, so it must go through the same gate.
+	if fresh, err := s.Game.State(r.Context(), rec.Run.ID); err != nil {
+		log.Printf("state: %v", err)
+	} else {
+		rec = fresh
 	}
 	s.render(w, "run.html", s.runData(r, p, rec, nil))
+}
+
+// gamePage renders the new screen (docs/GAME_SCREEN.md §11): a standalone
+// shell that gets all its state from GET /api/run/{id}, a single code path.
+// It does not itself load or catch up the run; the ownership check in
+// withRun is enough.
+func (s *Server) gamePage(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	s.render(w, "game.html", map[string]any{"RunID": rec.Run.ID, "Dev": s.Dev})
 }
 
 func (s *Server) act(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
@@ -375,46 +388,57 @@ func (s *Server) act(w http.ResponseWriter, r *http.Request, p *store.Player, re
 }
 
 func (s *Server) balance(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
-	money, cost := rec.Run.CheckBalance()
-	_ = s.Game.Store.PutRun(r.Context(), rec)
-	s.render(w, "frag_turn.html", s.runData(r, p, rec, map[string]any{"Balance": money, "BalanceCost": cost, "ShowBalance": true}))
+	pinned := false
+	for _, m := range rec.Run.World.PinnedMetrics {
+		if m == "money" {
+			pinned = true
+		}
+	}
+	// Route through the locked service, the same as the new screen's
+	// balance route: it uses the current watch (WatchAt(now)), refuses while
+	// paused or with a move in flight, and never races an unlocked save.
+	fresh, err := s.Game.Look(r.Context(), rec.Run.ID)
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec = fresh
+	s.render(w, "frag_turn.html", s.runData(r, p, rec, map[string]any{"Balance": rec.Run.World.Money, "BalanceCost": !pinned, "ShowBalance": true}))
 }
 
 func (s *Server) pin(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
-	op := "pin"
-	if r.FormValue("unpin") == "1" {
-		op = "unpin"
-	}
+	pinned := r.FormValue("unpin") != "1"
 	key := r.FormValue("key")
 	if key == "" {
 		key = "money"
 	}
-	rec.Run.Apply(engine.Proposal{Deltas: []engine.Delta{{Op: op, Key: key}}}, engine.Source{Kind: "engine"})
-	_ = s.Game.Store.PutRun(r.Context(), rec)
-	s.render(w, "frag_turn.html", s.runData(r, p, rec, nil))
+	fresh, err := s.Game.Pin(r.Context(), rec.Run.ID, key, pinned)
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
 }
 
+// todo lets a paper go. There is no free "done": a paper only closes when a
+// move deals with it. The web layer does not mutate the run itself; it asks
+// the locked service (LetGo), which also records the miss.
 func (s *Server) todo(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
-	id, what := r.PathValue("todo"), r.PathValue("what")
-	for i := range rec.Run.Todos {
-		if rec.Run.Todos[i].ID == id {
-			switch what {
-			case "done":
-				rec.Run.Todos[i].Done = true
-			case "dismiss":
-				rec.Run.Todos[i].Dismissed = true
-				// Dismissing is ignoring. The engine remembers.
-				rec.Run.Missed = append(rec.Run.Missed, engine.MissedThing{Day: rec.Run.CurrentDay, What: rec.Run.Todos[i].Text})
-			}
-		}
+	if r.PathValue("what") != "dismiss" {
+		s.fail(w, r, http.StatusBadRequest, "no such paper")
+		return
 	}
-	_ = s.Game.Store.PutRun(r.Context(), rec)
-	s.render(w, "frag_turn.html", s.runData(r, p, rec, nil))
+	fresh, err := s.Game.LetGo(r.Context(), rec.Run.ID, r.PathValue("todo"))
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
 }
 
 func (s *Server) tool(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
 	name, tool := r.PathValue("plugin"), r.PathValue("tool")
-	res, err := s.Game.InvokeTool(r.Context(), rec, name, tool, r.FormValue("input"))
+	res, err := s.Game.InvokeTool(r.Context(), rec.Run.ID, name, tool, r.FormValue("input"))
 	if err != nil {
 		if errors.Is(err, plugin.ErrNoSuchTool) {
 			s.fail(w, r, 404, "no such tool")
@@ -431,11 +455,11 @@ func (s *Server) tool(w http.ResponseWriter, r *http.Request, p *store.Player, r
 }
 
 func (s *Server) exit(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
-	if err := s.Game.Exit(r.Context(), rec, r.FormValue("kind"), r.FormValue("note")); err != nil {
+	if _, err := s.Game.Exit(r.Context(), rec.Run.ID, r.FormValue("kind"), r.FormValue("note")); err != nil {
 		s.fail(w, r, 400, err.Error())
 		return
 	}
-	http.Redirect(w, r, "/run/"+rec.Run.ID, http.StatusSeeOther)
+	http.Redirect(w, r, "/run/"+rec.Run.ID+"/classic", http.StatusSeeOther)
 }
 
 func (s *Server) devState(w http.ResponseWriter, r *http.Request, _ *store.Player, rec *store.RunRecord) {

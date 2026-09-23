@@ -1,0 +1,177 @@
+/* game.css — docs/GAME_SCREEN.md §2, §6, §11. Same tokens as layout.html,
+   plus four watch tints. Mobile-first; a two-column board from 1024px. */
+
+:root {
+  --bg: #faf8f3;
+  --ink: #1e1c19;
+  --muted: #7a746b;
+  --line: #e2ddd3;
+  --accent: #8a3b12;
+  --panel: #fffdf9;
+  --tint-morning: #fff6e0;
+  --tint-afternoon: #fef1e6;
+  --tint-evening: #efe6f4;
+  --tint-night: #e3e6f0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161513;
+    --ink: #ebe6dc;
+    --muted: #8f887c;
+    --line: #2d2a25;
+    --accent: #e08a4f;
+    --panel: #1e1c19;
+    --tint-morning: #2a2312;
+    --tint-afternoon: #2a1f16;
+    --tint-evening: #201a29;
+    --tint-night: #171a26;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font: 16px/1.5 Georgia, "Times New Roman", serif;
+  min-height: 100vh;
+}
+#app { max-width: 640px; margin: 0 auto; padding: 0 16px 96px; }
+.loading { padding: 40px 16px; color: var(--muted); text-align: center; }
+
+button { font: inherit; cursor: pointer; }
+button:disabled { cursor: default; opacity: .55; }
+input, select, textarea { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+
+.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: 4px; padding: 4px 10px; }
+
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0;
+}
+
+/* ---------- HUD ---------- */
+
+.hud { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 10px 0 6px; border-bottom: 1px solid var(--line); }
+.hud-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.hud-day, .hud-time { font-weight: bold; }
+.hud-money { margin-left: auto; border: 0; background: transparent; color: var(--ink); padding: 2px 6px; }
+.hud-pause { border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--accent); padding: 4px 10px; }
+.hud-sub { font-size: 13px; display: flex; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
+.hud-metric { }
+.pause-banner { margin-top: 6px; padding: 6px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: 13px; }
+
+.pulse { animation: pulseOnce .4s ease-out; }
+@keyframes pulseOnce { 0% { opacity: .3; } 100% { opacity: 1; } }
+
+/* ---------- run line ---------- */
+
+.run-line { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 4px; -webkit-overflow-scrolling: touch; }
+.run-day { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 2px; background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 2px 6px; color: var(--muted); }
+.run-day.today { border-color: var(--line); color: var(--ink); }
+.run-arrival { font-size: 10px; color: var(--accent); line-height: 1; }
+.run-cells { font-size: 12px; letter-spacing: 1px; }
+
+/* ---------- board ---------- */
+
+.board { list-style: none; margin: 10px 0; padding: 0; }
+.board.paused { filter: grayscale(1); }
+.watch { padding: 10px 0; border-bottom: 1px solid var(--line); transition: background-color 2s; }
+.watch:nth-child(1) { background: var(--tint-morning); }
+.watch:nth-child(2) { background: var(--tint-afternoon); }
+.watch:nth-child(3) { background: var(--tint-evening); }
+.watch:nth-child(4) { background: var(--tint-night); border-bottom: 0; }
+.watch h3 { margin: 0 0 6px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; font-weight: normal; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+.watch.ahead { opacity: .45; }
+.watch.gone { opacity: .55; transition: opacity .6s; }
+.watch.gone h3, .watch.ahead h3 { margin-bottom: 0; }
+
+.fuse { position: relative; flex: 1; height: 4px; background: var(--line); border-radius: 2px; display: inline-flex; align-items: center; max-width: 140px; }
+.fuse-fill { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
+.fuse-time { position: absolute; right: -46px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+
+.bar { height: 4px; background: var(--line); border-radius: 2px; }
+
+.arrival { margin: 4px 0; font-size: 14px; }
+
+/* ---------- cards ---------- */
+
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; margin-top: 4px; }
+.card.face-down { border-style: dashed; }
+.card.collapsed .prose, .card.collapsed .action { display: none; }
+.card h4.stamp { margin: 0 0 4px; font-weight: bold; font-size: 15px; transform: rotate(var(--rot, 0deg)); transform-origin: left center; }
+/* .landing marks only the card that is actively revealing (or just finished)
+   in this browser session, so a settled history card never replays this on
+   mount (a reload, or the reveal→settled transition, used to re-trigger it). */
+.card.landing h4.stamp { animation: stampIn .15s ease-out; }
+@keyframes stampIn { from { transform: scale(1.2) rotate(var(--rot, 0deg)); } to { transform: scale(1) rotate(var(--rot, 0deg)); } }
+.card .action { margin: 0 0 6px; font-style: italic; color: var(--muted); }
+.card .prose { margin: 0; }
+.card .under-way { margin: 0 0 4px; color: var(--muted); }
+.slot-error { color: var(--accent); font-size: 13px; margin: 0 0 6px; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip {
+  font-size: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 999px;
+  padding: 2px 8px; opacity: 0; animation: chipIn .2s ease-out forwards;
+  animation-delay: calc(var(--i, 0) * 120ms);
+}
+@keyframes chipIn { from { opacity: 0; } to { opacity: 1; } }
+
+/* ---------- slot ---------- */
+
+.slot-input { width: 100%; min-height: 64px; padding: 8px 10px; resize: vertical; }
+.slot-row { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.slot-row select { flex: 1 1 auto; min-width: 0; padding: 6px 8px; }
+.go { background: var(--accent); color: #fff; border: 0; border-radius: 4px; padding: 8px 16px; }
+
+/* ---------- pile ---------- */
+
+.pile { margin: 16px 0; }
+.pile h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: normal; }
+.pile ul { list-style: none; margin: 0; padding: 0; }
+.paper { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; background: var(--panel); }
+.paper.aged { background: color-mix(in srgb, var(--panel) 80%, #d8c98a 20%); }
+.paper p { margin: 0 0 4px; }
+.paper button { margin-right: 6px; margin-top: 4px; }
+
+/* ---------- sheet bar ---------- */
+
+.sheet-bar { position: sticky; bottom: 0; display: flex; gap: 8px; background: var(--bg); border-top: 1px solid var(--line); padding: 8px 0; margin-top: 12px; overflow-x: auto; }
+.sheet-bar button { background: transparent; border: 1px solid var(--line); border-radius: 4px; padding: 6px 10px; color: var(--ink); white-space: nowrap; }
+
+/* ---------- dialogs ---------- */
+
+dialog { border: 1px solid var(--line); border-radius: 8px; padding: 16px; background: var(--panel); color: var(--ink); max-width: 480px; width: calc(100% - 32px); }
+dialog::backdrop { background: rgba(0,0,0,.35); }
+dialog h3 { margin-top: 0; }
+.radio { display: block; margin: 4px 0; }
+.people li { margin-bottom: 10px; }
+.net-error { color: var(--accent); font-size: 13px; text-align: center; }
+.error-line { color: var(--muted); font-size: 13px; text-align: center; padding: 4px 0; }
+
+.end-screen { padding: 40px 0; text-align: center; }
+
+/* ---------- desktop: two columns ---------- */
+
+@media (min-width: 1024px) {
+  /* The grid children are .hud/.board/.pile/.sheet-bar, which App renders
+     inside <div class="app">, not directly inside #app (the <main> root) —
+     so the grid itself belongs on .app, or it never splits into columns
+     (finding). #app just sizes the container. */
+  #app { max-width: 980px; padding: 16px; }
+  .app { display: grid; grid-template-columns: minmax(0,640px) 1fr; gap: 24px; align-items: start; }
+  .hud, .net-error, .error-line { grid-column: 1 / -1; }
+  .board { grid-column: 1; }
+  .pile, .sheet-bar { grid-column: 2; }
+  .sheet-bar { position: static; flex-direction: column; align-items: flex-start; border-top: 0; }
+}
+
+/* ---------- motion & reduced motion (§6) ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .watch, .card h4.stamp, .chip, .pulse { animation: none !important; transition: none !important; }
+  .chip { opacity: 1; }
+}

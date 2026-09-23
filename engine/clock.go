@@ -9,20 +9,119 @@ import (
 // engine computes how many in-game days elapsed from wall-clock time and
 // resolves each day in order. The clock keeps running while they are away.
 
-// DayAt returns the in-game day for a wall-clock time, from the current anchor.
+// anchorAt is AnchorAtMs, or StartedAt when that is still zero (a run that
+// has never had its time scale changed).
+func (r *Run) anchorAt() int64 {
+	if r.AnchorAtMs == 0 {
+		return r.StartedAt
+	}
+	return r.AnchorAtMs
+}
+
+// clockNow is the wall-clock time the run's clock reads at now: now itself,
+// or the moment it was paused, frozen, while paused.
+func (r *Run) clockNow(now int64) int64 {
+	if r.PausedAtMs != 0 {
+		return r.PausedAtMs
+	}
+	return now
+}
+
+// DayAt returns the in-game day for a wall-clock time, from the current
+// anchor. It is pause-aware: everything built on it (CatchUp, WatchAt,
+// NextDayAtMs) inherits the pause through clockNow.
 func (r *Run) DayAt(nowMs int64) int {
 	if r.TimeScaleMs <= 0 {
 		return r.CurrentDay
 	}
-	anchorAt := r.AnchorAtMs
-	if anchorAt == 0 {
-		anchorAt = r.StartedAt
-	}
-	elapsed := nowMs - anchorAt
+	elapsed := r.clockNow(nowMs) - r.anchorAt()
 	if elapsed < 0 {
 		return r.CurrentDay
 	}
 	return r.AnchorDay + int(elapsed/r.TimeScaleMs)
+}
+
+// dayStartAt is the wall-clock time the day DayAt(nowMs) began.
+func (r *Run) dayStartAt(nowMs int64) int64 {
+	return r.anchorAt() + int64(r.DayAt(nowMs)-r.AnchorDay)*r.TimeScaleMs
+}
+
+// WatchAt returns which of the day's four watches (0 Morning .. 3 Night)
+// nowMs falls in, clamped to range.
+func (r *Run) WatchAt(nowMs int64) int {
+	if r.TimeScaleMs <= 0 {
+		return 0
+	}
+	frac := float64(r.clockNow(nowMs)-r.dayStartAt(nowMs)) / float64(r.TimeScaleMs)
+	w := int(math.Floor(4 * frac))
+	if w < 0 {
+		return 0
+	}
+	if w > 3 {
+		return 3
+	}
+	return w
+}
+
+// NextDayAtMs is the wall-clock time dawn next arrives. While paused, it is
+// instead when dawn would arrive if the run were resumed right now.
+func (r *Run) NextDayAtMs(nowMs int64) int64 {
+	next := r.dayStartAt(nowMs) + r.TimeScaleMs
+	if r.PausedAtMs != 0 {
+		next += nowMs - r.PausedAtMs
+	}
+	return next
+}
+
+// NextFreeWatch is the earliest watch (0..3) not yet spent, covered or gone;
+// SlotsPerDay (4) means none is left today.
+func (r *Run) NextFreeWatch() int {
+	return SlotsPerDay - r.SlotsLeft
+}
+
+// StartWatch marks every watch up to and including w as spent, which is how
+// a watch that passed unplayed becomes gone. It refuses a watch outside
+// 0..3, or one a move has already been played into (NextFreeWatch() > w).
+func (r *Run) StartWatch(w int) error {
+	if w < 0 || w > 3 {
+		return fmt.Errorf("watch %d out of range", w)
+	}
+	if r.NextFreeWatch() > w {
+		return fmt.Errorf("watch %d already spent", w)
+	}
+	if left := SlotsPerDay - w; left < r.SlotsLeft {
+		r.SlotsLeft = left
+	}
+	return nil
+}
+
+// Pause freezes the clock at now. It refuses a run that is not active, or
+// already paused.
+func (r *Run) Pause(now int64) error {
+	if r.Status != "active" {
+		return fmt.Errorf("run is not active")
+	}
+	if r.PausedAtMs != 0 {
+		return fmt.Errorf("already paused")
+	}
+	r.PausedAtMs = now
+	return nil
+}
+
+// Resume unfreezes the clock, re-anchoring so the day, watch and in-day
+// fraction at now are exactly what they were at the moment of Pause. It
+// refuses a run that is not paused.
+func (r *Run) Resume(now int64) error {
+	if r.PausedAtMs == 0 {
+		return fmt.Errorf("run is not paused")
+	}
+	wait := now - r.PausedAtMs
+	if wait < 0 {
+		wait = 0
+	}
+	r.AnchorAtMs = r.anchorAt() + wait
+	r.PausedAtMs = 0
+	return nil
 }
 
 // SetTimeScale changes real-ms-per-day without jumping the current day.
@@ -32,7 +131,7 @@ func (r *Run) SetTimeScale(nowMs int64, scaleMs int64) error {
 	}
 	r.CurrentDay = r.DayAt(nowMs)
 	r.AnchorDay = r.CurrentDay
-	r.AnchorAtMs = nowMs
+	r.AnchorAtMs = r.clockNow(nowMs)
 	r.TimeScaleMs = scaleMs
 	return nil
 }

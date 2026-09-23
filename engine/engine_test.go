@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -208,8 +209,11 @@ func TestViewHidesChecklistUntilDiscovered(t *testing.T) {
 	if r.View().Money != nil {
 		t.Fatal("money shown without pin")
 	}
-	_, cost := r.CheckBalance()
-	if !cost {
+	before := r.SlotsLeft
+	if _, err := r.Look(r.NextFreeWatch()); err != nil {
+		t.Fatal(err)
+	}
+	if r.SlotsLeft != before-1 {
 		t.Fatal("checking balance should cost a slot")
 	}
 }
@@ -225,5 +229,227 @@ func TestOnlyFounderEndsRun(t *testing.T) {
 	res := r.Apply(Proposal{Narration: "x"}, Source{Kind: "llm"})
 	if len(res.Rejected) == 0 {
 		t.Fatal("exited run accepted a proposal")
+	}
+}
+
+// ---------- pause and resume ----------
+
+func TestPauseFreezesTheClock(t *testing.T) {
+	r := newTestRun()
+	r.TimeScaleMs = 1000
+	now := r.StartedAt + 600 // 0.6 into day 0: watch 2 (Evening)
+	if err := r.Pause(now); err != nil {
+		t.Fatal(err)
+	}
+	day, watch := r.DayAt(now), r.WatchAt(now)
+	if watch != 2 {
+		t.Fatalf("test setup: expected watch 2, got %d", watch)
+	}
+	later := now + 3*24*60*60*1000 // 3 real days later
+	if r.DayAt(later) != day || r.WatchAt(later) != watch {
+		t.Fatalf("clock moved while paused: day %d (was %d), watch %d (was %d)", r.DayAt(later), day, r.WatchAt(later), watch)
+	}
+	if reps := r.CatchUp(later); len(reps) != 0 {
+		t.Fatalf("CatchUp resolved %d days past the pause point", len(reps))
+	}
+	if err := r.Resume(later); err != nil {
+		t.Fatal(err)
+	}
+	if r.DayAt(later) != day || r.WatchAt(later) != watch {
+		t.Fatalf("resume did not preserve the moment: day %d (was %d), watch %d (was %d)", r.DayAt(later), day, r.WatchAt(later), watch)
+	}
+}
+
+func TestPauseResumeErrors(t *testing.T) {
+	r := newTestRun()
+	if err := r.Resume(r.StartedAt); err == nil {
+		t.Fatal("resuming a run that isn't paused should error")
+	}
+	if err := r.Pause(r.StartedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Pause(r.StartedAt); err == nil {
+		t.Fatal("pausing twice should error")
+	}
+	if err := r.Resume(r.StartedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Resume(r.StartedAt); err == nil {
+		t.Fatal("resuming twice should error")
+	}
+
+	r2 := newTestRun()
+	if err := r2.PlayerExit("shutdown", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := r2.Pause(r2.StartedAt); err == nil {
+		t.Fatal("pausing an exited run should error")
+	}
+}
+
+// ---------- watches ----------
+
+func TestStartWatchGatesRepeats(t *testing.T) {
+	r := newTestRun()
+	if err := r.StartWatch(0); err != nil {
+		t.Fatal(err)
+	}
+	r.Apply(Proposal{SlotCost: 1}, Source{Kind: "llm"}) // spends watch 0
+	if err := r.StartWatch(0); err == nil {
+		t.Fatal("a second move in the same watch should be refused")
+	}
+}
+
+func TestStartWatchSkipsUnplayedWatches(t *testing.T) {
+	r := newTestRun()
+	if err := r.StartWatch(2); err != nil { // Evening; Morning and Afternoon go unplayed
+		t.Fatal(err)
+	}
+	if r.SlotsLeft != 2 {
+		t.Fatalf("expected 2 slots left, got %d", r.SlotsLeft)
+	}
+	res := r.Apply(Proposal{SlotCost: 4}, Source{Kind: "llm"})
+	if res.SlotCost != 2 || r.SlotsLeft != 0 {
+		t.Fatalf("a cost of 4 should clamp to 2: %+v slots=%d", res, r.SlotsLeft)
+	}
+}
+
+func TestLookCostsTheWatchAndIsRefusedWhenSpent(t *testing.T) {
+	r := newTestRun()
+	money, err := r.Look(0)
+	if err != nil || money != r.World.Money || r.SlotsLeft != SlotsPerDay-1 {
+		t.Fatalf("look = %d, %v; slots=%d", money, err, r.SlotsLeft)
+	}
+	if _, err := r.Look(0); err == nil {
+		t.Fatal("looking again into an already-spent watch should be refused")
+	}
+	r.SlotsLeft = 0
+	if _, err := r.Look(3); err == nil {
+		t.Fatal("look should be refused with no free watch")
+	}
+}
+
+// ---------- changes (chips) ----------
+
+func TestChangesWhitelist(t *testing.T) {
+	r := newTestRun()
+	r.Risks = []RiskItem{{ID: "gst", Label: "No GSTIN"}}
+	r.NPCs = []NPC{{ID: "npc-1", Name: "Papa", Relation: "father"}}
+
+	r.Apply(Proposal{
+		Narration: "A quiet day.",
+		Deltas: []Delta{
+			{Op: "hidden_issue_add", Text: "a bug nobody noticed"},
+			{Op: "risk_discover", Key: "gst"},
+			{Op: "risk_tick", Key: "gst"},
+			{Op: "npc_disposition", Key: "npc-1", Percent: 0.2},
+			{Op: "build_phase_add", Amount: 1},
+			{Op: "money_add", Amount: -100}, // unpinned
+		},
+	}, Source{Kind: "llm"})
+	if entry := r.Log[len(r.Log)-1]; len(entry.Changes) != 0 {
+		t.Fatalf("hidden, risk, disposition and unpinned money deltas should yield no chips, got %v", entry.Changes)
+	}
+
+	r.Apply(Proposal{Deltas: []Delta{{Op: "pin", Key: "money"}}}, Source{Kind: "engine"})
+	r.Apply(Proposal{Narration: "Payday.", Deltas: []Delta{{Op: "money_add", Amount: 500}}}, Source{Kind: "llm"})
+	entry := r.Log[len(r.Log)-1]
+	if len(entry.Changes) != 1 || entry.Changes[0] != "+₹500" {
+		t.Fatalf("a pinned money_add should yield one chip, got %v", entry.Changes)
+	}
+}
+
+// ---------- papers ----------
+
+func TestLetGoRecordsMissedThing(t *testing.T) {
+	r := newTestRun()
+	r.Todos = append(r.Todos, Todo{ID: "todo-1-x", Day: 0, Text: "Call the CA"})
+	if err := r.LetGo(0); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Todos[0].Dismissed {
+		t.Fatal("paper not dismissed")
+	}
+	if len(r.Missed) != 1 || r.Missed[0].What != "Call the CA" {
+		t.Fatalf("missed thing not recorded: %+v", r.Missed)
+	}
+	if err := r.LetGo(0); err == nil {
+		t.Fatal("letting go an already-closed paper should error")
+	}
+}
+
+func TestCloseTodoViaAboutAndTodoClose(t *testing.T) {
+	r := newTestRun()
+	r.Todos = append(r.Todos,
+		Todo{ID: "todo-1-a", Day: 0, Text: "Reply to Meera"},
+		Todo{ID: "todo-1-b", Day: 0, Text: "Chase the agency"},
+	)
+	// "about": once a move that took the paper up lands, the game layer
+	// closes it directly.
+	if err := r.CloseTodo(0); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Todos[0].Done {
+		t.Fatal("paper taken up was not closed")
+	}
+
+	// todo_close: the narrator decides a move dealt with a paper without
+	// taking it up.
+	res := r.Apply(Proposal{Narration: "x", Deltas: []Delta{{Op: "todo_close", Key: "t1"}}}, Source{Kind: "llm"})
+	if len(res.Rejected) != 0 {
+		t.Fatalf("todo_close rejected: %+v", res.Rejected)
+	}
+	if !r.Todos[1].Done {
+		t.Fatal("todo_close did not close its paper")
+	}
+}
+
+func TestPluginsCannotUseTodoClose(t *testing.T) {
+	r := newTestRun()
+	r.Todos = append(r.Todos, Todo{ID: "todo-1-a", Day: 0, Text: "Reply to Meera"})
+	res := r.Apply(Proposal{Deltas: []Delta{{Op: "todo_close", Key: "t0"}}}, Source{Kind: "plugin", Name: "notepad"})
+	if len(res.Rejected) != 1 {
+		t.Fatalf("expected todo_close to be rejected from a plugin: %+v", res.Rejected)
+	}
+	if r.Todos[0].Done {
+		t.Fatal("plugin closed a paper")
+	}
+}
+
+// ---------- leak-safe View ----------
+
+func TestViewIsLeakSafe(t *testing.T) {
+	r := newTestRun()
+	r.NPCs = []NPC{{ID: "npc-1", Name: "Papa", Relation: "father", Disposition: 0.7, Source: "player"}}
+	r.Todos = []Todo{
+		{ID: "todo-0-risk-gst", Day: 0, Text: "GST notice", Source: "risk:gst"},
+		{ID: "todo-1-x", Day: 1, Text: "Notepad reminder", Source: "plugin:notepad"},
+	}
+	r.Log = []LogEntry{
+		{Day: 0, Kind: "narration", Text: "x", Source: "llm"},
+		{Day: 0, Kind: "event", Text: "y", Source: "risk:gst"},
+		{Day: 0, Kind: "system", Text: "z", Source: "missed"},
+		{Day: 0, Kind: "narration", Text: "w", Source: "plugin:notepad"},
+	}
+	v := r.View()
+
+	if v.KnownNPCs[0].Disposition != 0 || v.KnownNPCs[0].Source != "" {
+		t.Fatalf("npc leaked: %+v", v.KnownNPCs[0])
+	}
+	if v.Todos[0].ID != "t0" || v.Todos[0].Source != "" {
+		t.Fatalf("todo 0 leaked: %+v", v.Todos[0])
+	}
+	if v.Todos[1].ID != "t1" || v.Todos[1].Source != "plugin:notepad" {
+		t.Fatalf("todo 1 wrong: %+v", v.Todos[1])
+	}
+	for _, e := range v.Log {
+		if e.Source != "" && e.Source != "plugin:notepad" {
+			t.Fatalf("log source leaked: %q", e.Source)
+		}
+	}
+	for _, td := range v.Todos {
+		if strings.Contains(td.ID, "risk") {
+			t.Fatalf("stored todo id (embeds a risk id) leaked: %q", td.ID)
+		}
 	}
 }

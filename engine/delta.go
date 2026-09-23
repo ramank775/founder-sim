@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -16,6 +17,11 @@ type Proposal struct {
 	// system note (plugins do not narrate; the LLM does).
 	Narration string `json:"narration,omitempty"`
 
+	// Headline is at most 8 words saying what happened: the stamp. Optional;
+	// Apply falls back when it and every outcome's are empty (see Headline
+	// fallback in Apply).
+	Headline string `json:"headline,omitempty"`
+
 	// SlotCost is how much of the day the action consumed. The engine clamps.
 	SlotCost int `json:"slot_cost,omitempty"`
 
@@ -29,11 +35,18 @@ type Proposal struct {
 	Todos   []string          `json:"todos,omitempty"`
 	Pending []PendingProposal `json:"pending,omitempty"`
 	NPCs    []NPCProposal     `json:"npcs,omitempty"`
+
+	// Action and About are never set from JSON: the game layer fills them in
+	// (the player's words verbatim, and the text of the paper taken up)
+	// before calling Apply, so the model cannot forge them.
+	Action string `json:"-"`
+	About  string `json:"-"`
 }
 
 type Outcome struct {
 	Weight    float64 `json:"weight"`
 	Narration string  `json:"narration"`
+	Headline  string  `json:"headline,omitempty"`
 	Deltas    []Delta `json:"deltas,omitempty"`
 }
 
@@ -66,6 +79,8 @@ type NPCProposal struct {
 //	risk_tick        Key (risk id)
 //	risk_discover    Key (risk id)
 //	exit             Text (sold|shutdown|walked_away)
+//	todo_close       Key (paper id, "t{index}"); LLM only, for a move that
+//	                 genuinely dealt with an open paper without taking it up
 type Delta struct {
 	Op      string  `json:"op"`
 	Key     string  `json:"key,omitempty"`
@@ -97,7 +112,10 @@ type Rejection struct {
 // Result is what Apply did.
 type Result struct {
 	Narration     string      `json:"narration"`
-	ChosenOutcome int         `json:"chosen_outcome"` // -1 if none
+	Headline      string      `json:"headline,omitempty"` // the stamp; see Apply's fallback
+	Outcome       string      `json:"outcome,omitempty"`  // the rolled branch's own prose
+	Rolled        bool        `json:"rolled,omitempty"`   // len(Outcomes) >= 2
+	ChosenOutcome int         `json:"chosen_outcome"`     // -1 if none
 	SlotCost      int         `json:"slot_cost"`
 	Applied       []Delta     `json:"applied"`
 	Rejected      []Rejection `json:"rejected"`
@@ -117,6 +135,9 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 		res.Rejected = append(res.Rejected, Rejection{"proposal", "run is not active"})
 		return res
 	}
+
+	// The watch this move lands in, read before the cost is subtracted.
+	watch := r.NextFreeWatch()
 
 	// Slot cost. Plugins cannot spend the player's time; only the engine
 	// decides that (from the LLM's proposal, clamped).
@@ -146,6 +167,7 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 
 	// Pick an outcome.
 	deltas := append([]Delta(nil), p.Deltas...)
+	var chosenNarration string
 	if len(p.Outcomes) > 0 {
 		w := make([]float64, len(p.Outcomes))
 		for i, o := range p.Outcomes {
@@ -154,25 +176,32 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 		idx := r.Pick(w)
 		res.ChosenOutcome = idx
 		chosen := p.Outcomes[idx]
-		if src.Kind == "llm" && strings.TrimSpace(chosen.Narration) != "" {
+		chosenNarration = strings.TrimSpace(chosen.Narration)
+		if src.Kind == "llm" && chosenNarration != "" {
 			if res.Narration != "" {
 				res.Narration += "\n\n"
 			}
-			res.Narration += strings.TrimSpace(chosen.Narration)
+			res.Narration += chosenNarration
 		}
 		deltas = append(deltas, chosen.Deltas...)
 	}
+	res.Rolled = len(p.Outcomes) >= 2
 
-	// Apply deltas one by one.
+	// Apply deltas one by one, collecting the whitelisted ones as chips.
+	var changes []string
 	for _, d := range deltas {
 		if err := r.applyDelta(d, src); err != nil {
 			res.Rejected = append(res.Rejected, Rejection{d.Op + " " + d.Key, err.Error()})
 			continue
 		}
 		res.Applied = append(res.Applied, d)
+		if chip, ok := r.changeChip(d); ok {
+			changes = append(changes, chip)
+		}
 	}
 
 	// Todos: anyone may add player-visible to-dos. Capped per turn.
+	newTodos := 0
 	for i, t := range p.Todos {
 		if i >= 10 {
 			res.Rejected = append(res.Rejected, Rejection{"todo", "too many todos in one proposal"})
@@ -186,6 +215,10 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 			ID: fmt.Sprintf("todo-%d-%d-%s", r.CurrentDay, len(r.Todos), src.Kind), Day: r.CurrentDay,
 			Text: t, Source: src.String(),
 		})
+		newTodos++
+	}
+	if newTodos > 0 {
+		changes = append(changes, fmt.Sprintf("%d came up", newTodos))
 	}
 
 	// Pending events: anyone may schedule; the engine owns the roll.
@@ -220,12 +253,100 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 			Relation: np.Relation, PlayerDescription: np.Description,
 			Disposition: 0, Source: src.String(),
 		})
+		changes = append(changes, fmt.Sprintf("%s (%s)", name, np.Relation))
+	}
+
+	if src.Kind == "llm" {
+		res.Outcome = chosenNarration
+		switch {
+		case res.ChosenOutcome >= 0 && strings.TrimSpace(p.Outcomes[res.ChosenOutcome].Headline) != "":
+			res.Headline = strings.TrimSpace(p.Outcomes[res.ChosenOutcome].Headline)
+		case strings.TrimSpace(p.Headline) != "":
+			res.Headline = strings.TrimSpace(p.Headline)
+		default:
+			res.Headline = FirstHeadline(res.Narration)
+		}
 	}
 
 	if res.Narration != "" {
-		r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "narration", Text: res.Narration, Source: src.String()})
+		r.Log = append(r.Log, LogEntry{
+			Day: r.CurrentDay, Kind: "narration", Text: res.Narration, Source: src.String(),
+			Watch: watch, Action: p.Action, About: p.About, Headline: res.Headline,
+			Outcome: res.Outcome, Rolled: res.Rolled, Cost: res.SlotCost, Changes: changes,
+		})
 	}
 	return res
+}
+
+// FirstHeadline is the Headline fallback when neither the chosen outcome nor
+// the proposal gave one: the first sentence of the prose, cut to 8 words.
+// Exported so the API layer can apply the same fallback to log entries
+// written before Headline existed.
+func FirstHeadline(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	end := len(s)
+	for i, ch := range s {
+		if ch == '.' || ch == '!' || ch == '?' || ch == '\n' {
+			end = i
+			break
+		}
+	}
+	const maxWords = 8
+	words := strings.Fields(s[:end])
+	if len(words) > maxWords {
+		words = words[:maxWords]
+	}
+	return strings.Join(words, " ")
+}
+
+// changeChip formats a delta as a player-facing chip when it is on the
+// whitelist, or reports it should stay invisible. Never surfaced: hidden
+// issues, risk state, disposition, build phase, pending events, pin/unpin,
+// exit, and money or a metric that is not pinned at the moment it changes.
+func (r *Run) changeChip(d Delta) (string, bool) {
+	switch d.Op {
+	case "users_add":
+		if d.Amount < 0 {
+			return fmt.Sprintf("−%d users", -d.Amount), true
+		}
+		return fmt.Sprintf("+%d users", d.Amount), true
+	case "entity_incorp":
+		return d.Text, true
+	case "gstin":
+		return "GSTIN", true
+	case "known_bug_add":
+		return "Known bug: " + d.Text, true
+	case "cap_table_set":
+		return fmt.Sprintf("%s %s%%", d.Key, strconv.FormatFloat(d.Percent, 'f', -1, 64)), true
+	case "money_add":
+		if !r.isPinned("money") {
+			return "", false
+		}
+		if d.Amount < 0 {
+			return "−₹" + Rupees(-d.Amount), true
+		}
+		return "+₹" + Rupees(d.Amount), true
+	case "metric_set":
+		if !r.isPinned(d.Key) {
+			return "", false
+		}
+		return fmt.Sprintf("%s %d", d.Key, d.Amount), true
+	default:
+		return "", false
+	}
+}
+
+// isPinned reports whether key (a metric name, or "money") is pinned.
+func (r *Run) isPinned(key string) bool {
+	for _, m := range r.World.PinnedMetrics {
+		if m == key {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Run) findNPC(name string) *NPC {
@@ -252,6 +373,7 @@ var coreOps = map[string]bool{
 	"money_add": true, "users_add": true, "entity_incorp": true, "gstin": true,
 	"build_phase_add": true, "hidden_issue_add": true, "known_bug_add": true,
 	"cap_table_set": true, "risk_tick": true, "risk_discover": true, "exit": true,
+	"todo_close": true,
 }
 
 func (r *Run) applyDelta(d Delta, src Source) error {
@@ -384,24 +506,86 @@ func (r *Run) applyDelta(d Delta, src Source) error {
 		}
 		r.Status = "exited"
 		r.Exit = &Exit{Type: d.Text, Day: r.CurrentDay, Money: r.World.Money}
+	case "todo_close":
+		i, ok := TodoIndex(d.Key)
+		if !ok {
+			return fmt.Errorf("bad paper id %q", d.Key)
+		}
+		return r.CloseTodo(i)
 	default:
 		return fmt.Errorf("unknown op %q", d.Op)
 	}
 	return nil
 }
 
-// CheckBalance is the player deliberately looking at their money. It costs
-// a slot unless money is pinned.
-func (r *Run) CheckBalance() (int64, bool) {
-	for _, m := range r.World.PinnedMetrics {
-		if m == "money" {
-			return r.World.Money, false
-		}
+// TodoIndex parses a paper's public id ("t{index}") into its index in
+// Run.Todos. The stored Todo.ID (which may embed a risk id) never leaves the
+// engine; t{index} is the only id the player, the API or the LLM ever sees.
+func TodoIndex(publicID string) (int, bool) {
+	if len(publicID) < 2 || publicID[0] != 't' {
+		return 0, false
 	}
-	if r.SlotsLeft > 0 {
-		r.SlotsLeft--
+	n, err := strconv.Atoi(publicID[1:])
+	if err != nil || n < 0 {
+		return 0, false
 	}
-	return r.World.Money, true
+	return n, true
+}
+
+// LetGo dismisses the paper at index i: free, and the engine remembers it as
+// a thing that may resurface.
+func (r *Run) LetGo(i int) error {
+	t, err := r.todoAt(i)
+	if err != nil {
+		return err
+	}
+	t.Dismissed = true
+	r.Missed = append(r.Missed, MissedThing{Day: r.CurrentDay, What: t.Text})
+	return nil
+}
+
+// CloseTodo marks the paper at index i dealt with: a move addressed it,
+// either because it was taken up or because the narrator's todo_close op
+// says so.
+func (r *Run) CloseTodo(i int) error {
+	t, err := r.todoAt(i)
+	if err != nil {
+		return err
+	}
+	t.Done = true
+	return nil
+}
+
+func (r *Run) todoAt(i int) (*Todo, error) {
+	if i < 0 || i >= len(r.Todos) {
+		return nil, fmt.Errorf("no such paper")
+	}
+	t := &r.Todos[i]
+	if t.Done || t.Dismissed {
+		return nil, fmt.Errorf("paper already closed")
+	}
+	return t, nil
+}
+
+// Look is the player deliberately looking at their money. Pinned, it is
+// free and makes no log entry. Otherwise it costs watch w (refused exactly
+// like any other move into an already-spent watch, which is what stops a
+// free look once the day is over).
+func (r *Run) Look(w int) (int64, error) {
+	if r.isPinned("money") {
+		return r.World.Money, nil
+	}
+	if err := r.StartWatch(w); err != nil {
+		return 0, err
+	}
+	r.SlotsLeft--
+	amt := r.World.Money
+	headline := "₹" + Rupees(amt)
+	r.Log = append(r.Log, LogEntry{
+		Day: r.CurrentDay, Kind: "look", Watch: w, Cost: 1,
+		Headline: headline, Text: "You check the balance: " + headline + ".",
+	})
+	return amt, nil
 }
 
 // PlayerExit ends the run. Only the founder can do this.

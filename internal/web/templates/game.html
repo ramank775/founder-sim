@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Founder Sim</title>
+<link rel="stylesheet" href="/static/game/game.css">
+<script type="importmap">{"imports":{
+  "preact":"/static/vendor/preact.module.js", "preact/hooks":"/static/vendor/hooks.module.js",
+  "htm":"/static/vendor/htm.module.js", "@preact/signals-core":"/static/vendor/signals-core.module.js",
+  "@preact/signals":"/static/vendor/signals.module.js"}}</script>
+</head>
+<body>
+<main id="app" data-run="{{.RunID}}" {{if .Dev}}data-dev{{end}}>
+  <p class="loading">Loading&hellip;</p>
+</main>
+<script type="module" src="/static/game/game.js"></script>
+<noscript><a href="/run/{{.RunID}}/classic">Classic view</a></noscript>
+</body>
+</html>

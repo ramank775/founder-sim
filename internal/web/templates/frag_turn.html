@@ -29,8 +29,7 @@
     <ul class="todos">
     {{range .View.Todos}}
       <li>{{.Text}}
-        <form hx-post="/run/{{$.Run.ID}}/todo/{{.ID}}/done" hx-target="#game" hx-swap="outerHTML"><button class="ghost" type="submit">done</button></form>
-        <form hx-post="/run/{{$.Run.ID}}/todo/{{.ID}}/dismiss" hx-target="#game" hx-swap="outerHTML"><button class="ghost" type="submit">ignore</button></form>
+        <form hx-post="/run/{{$.Run.ID}}/todo/{{.ID}}/dismiss" hx-target="#game" hx-swap="outerHTML"><button class="ghost" type="submit">let it go</button></form>
       </li>
     {{end}}
     </ul>

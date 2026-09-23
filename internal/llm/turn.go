@@ -24,31 +24,51 @@ Rules you never break:
 - Be concrete and Indian: rupees, GST, CAs, MCA, WhatsApp, procurement, family. Use the FACTS given to you; do not invent regulations or fees beyond them. If the founder believes something false (an "imaginary wall"), you may let them keep believing it; reality only surfaces when they actually test it.
 - The HIDDEN CHECKLIST is for you only. Never list it or reveal an item the founder has not run into. When the founder genuinely completes an item (e.g. registers for GST), tick it with a risk_tick delta.
 - You do not decide luck. When an action could go more than one way, return several outcomes with weights; the engine rolls. Put what changes in typed deltas; prose alone changes nothing.
-- Time is the scarce thing. Every action costs slot_cost 1-4 of a 4-slot day. Doing something yourself costs slots, not money; hiring costs money and still costs a slot to manage.
+- A day has four watches: morning, afternoon, evening, night. slot_cost is how many watches the action takes, starting with the current one; never exceed the cap you are given. Doing something yourself costs watches, not money; hiring costs money and still costs a watch to manage.
 - Money: negative money_add to spend. You may not invent income; if the founder earns, it must come from a customer the state shows exists, and never more than 50000 in one turn.
 - NPCs: introduce a person only when the action needs one; use the founder's real people if they were described. Family and friends nag on their own schedule.
 - Keep narration to 2-5 short paragraphs, second person, present tense, no bullet points. Dry, a little wry, never cruel.
+- Give a headline: at most 8 words saying what happened, never judging or advising ("Papa hears it over lunch", not "A bold move"). One on the top level, and one on every outcome.
 
 Output: a single JSON object, nothing else, matching:
 {
   "narration": string,
+  "headline": string,           // at most 8 words; see the rule above
   "slot_cost": 1-4,
-  "outcomes": [{"weight": number, "narration": string, "deltas": [Delta]}],   // optional; 2-4 mutually exclusive branches
+  "outcomes": [{"weight": number, "narration": string, "headline": string, "deltas": [Delta]}],   // optional; 2-4 mutually exclusive branches
   "deltas": [Delta],            // always applied
   "todos": [string],            // things that now need attention (max 5)
   "pending": [{"in_days": int, "description": string, "probability": 0-1}],  // things that may come back later
   "npcs": [{"name": string, "relation": string, "description": string}]       // new people, if any
 }
 Delta = {"op": string, "key"?: string, "amount"?: integer, "percent"?: number, "text"?: string}
-ops: money_add(amount), users_add(amount), metric_set(key, amount), pin(key), unpin(key), entity_incorp(text=type), gstin, build_phase_add(amount), hidden_issue_add(text), known_bug_add(text), cap_table_set(key=holder, percent, text=vesting), npc_disposition(key=name, percent=-1..1), risk_tick(key=risk id), risk_discover(key=risk id)`
+ops: money_add(amount), users_add(amount), metric_set(key, amount), pin(key), unpin(key), entity_incorp(text=type), gstin, build_phase_add(amount), hidden_issue_add(text), known_bug_add(text), cap_table_set(key=holder, percent, text=vesting), npc_disposition(key=name, percent=-1..1), risk_tick(key=risk id), risk_discover(key=risk id), todo_close(key=t{n}) — only when the action itself dealt with an open paper without formally taking it up`
 
 // TurnInput is everything the narrator gets for one action.
 type TurnInput struct {
 	Run       *engine.Run
 	Action    string
+	Watch     int               // 0..3: the watch this move plays into
+	WatchCap  int               // >=1: the most watches this move may take (the player's "give it" budget, clamped to what's left in the day)
+	About     string            // text of the paper taken up, if any ("" = none)
 	SinceLast []engine.LogEntry // events that fired while the founder was away
 	Extra     []string          // plugin context (e.g. notepad contents), already labelled
 	Chapter   string
+}
+
+var watchNames = [4]string{"MORNING", "AFTERNOON", "EVENING", "NIGHT"}
+var watchHours = [4]string{"6 am to noon", "noon to 6 pm", "6 pm to midnight", "midnight to 6 am"}
+
+// watchName/watchHours are defensive about an out-of-range watch (should
+// never happen; the caller always passes 0..3).
+func clampWatch(w int) int {
+	if w < 0 {
+		return 0
+	}
+	if w > 3 {
+		return 3
+	}
+	return w
 }
 
 // Turn asks the model for a proposal for the founder's action. It retries
@@ -107,7 +127,17 @@ func ParseProposal(s string) (engine.Proposal, error) {
 func (n *Narrator) buildTurnPrompt(in TurnInput) string {
 	r := in.Run
 	var b strings.Builder
-	fmt.Fprintf(&b, "DAY %d. Slots left today: %d of %d.\n\n", r.CurrentDay, r.SlotsLeft, engine.SlotsPerDay)
+	w := clampWatch(in.Watch)
+	watchCap := in.WatchCap
+	if watchCap < 1 {
+		watchCap = 1
+	}
+	fmt.Fprintf(&b, "DAY %d, %s (%s). This action takes at most %d watch(es): slot_cost <= %d. Keep the narration in this time of day.\n\n",
+		r.CurrentDay, watchNames[w], watchHours[w], watchCap, watchCap)
+
+	if in.About != "" {
+		fmt.Fprintf(&b, "TAKING UP: %s\n\n", in.About)
+	}
 
 	fmt.Fprintf(&b, "FOUNDER\nJob: %s\nIdea: %s\nAge %d, %s, kids: %s. Technical relative to the idea: %v.\nMonthly obligations:",
 		r.Player.JobDescription, r.Player.Idea, r.Player.Age, orUnknown(r.Player.MaritalStatus), orUnknown(r.Player.Kids), r.Player.Technical)
@@ -188,6 +218,14 @@ func (n *Narrator) buildTurnPrompt(in TurnInput) string {
 		b.WriteString("\n")
 	}
 
+	if open := openPapers(r); len(open) > 0 {
+		b.WriteString("CAME UP AND STILL OPEN\n")
+		for _, o := range open {
+			fmt.Fprintf(&b, "- %s (day %d): %s\n", o.id, o.day, o.text)
+		}
+		b.WriteString("\n")
+	}
+
 	if len(in.SinceLast) > 0 {
 		b.WriteString("WHILE THE FOUNDER WAS AWAY these happened (weave them in if relevant, do not re-list them)\n")
 		for _, e := range in.SinceLast {
@@ -205,6 +243,13 @@ func (n *Narrator) buildTurnPrompt(in TurnInput) string {
 			if e.Kind == "narration" {
 				fmt.Fprintf(&b, "- day %d: %s\n", e.Day, truncate(e.Text, 300))
 			}
+		}
+		b.WriteString("\n")
+	}
+	if moves := recentMoves(r, 4); len(moves) > 0 {
+		b.WriteString("RECENT MOVES\n")
+		for _, m := range moves {
+			fmt.Fprintf(&b, "- day %d %s: %q -> %s\n", m.Day, watchNames[clampWatch(m.Watch)], m.Action, m.Headline)
 		}
 		b.WriteString("\n")
 	}
@@ -249,6 +294,38 @@ Reply with JSON only: {"segment": "...", "reason": "one line"}`, idea, job)
 		return engine.Segment(out.Segment), nil
 	}
 	return engine.SegmentB2BSaaS, fmt.Errorf("model returned unknown segment %q; defaulted", out.Segment)
+}
+
+type openPaper struct {
+	id   string
+	day  int
+	text string
+}
+
+// openPapers lists the still-open todos (no source: "There are no sources.").
+func openPapers(r *engine.Run) []openPaper {
+	var out []openPaper
+	for i, t := range r.Todos {
+		if t.Done || t.Dismissed {
+			continue
+		}
+		out = append(out, openPaper{id: fmt.Sprintf("t%d", i), day: t.Day, text: t.Text})
+	}
+	return out
+}
+
+// recentMoves is the last n narrated (move) beats, chronological.
+func recentMoves(r *engine.Run, n int) []engine.LogEntry {
+	var out []engine.LogEntry
+	for i := len(r.Log) - 1; i >= 0 && len(out) < n; i-- {
+		if r.Log[i].Kind == "narration" {
+			out = append(out, r.Log[i])
+		}
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
 }
 
 func orUnknown(s string) string {

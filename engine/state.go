@@ -4,6 +4,11 @@
 // the LLM and plugins *propose* Deltas, and Apply validates and rolls them.
 package engine
 
+import (
+	"strconv"
+	"strings"
+)
+
 // Segment is the internal classification of an idea. Never shown to the player.
 type Segment string
 
@@ -131,8 +136,9 @@ type Run struct {
 	StartedAt int64  `json:"started_at"` // unix ms, wall clock
 	// TimeScaleMs is real milliseconds per in-game day. Default 1 hour.
 	TimeScaleMs int64  `json:"time_scale_ms"`
-	AnchorDay   int    `json:"anchor_day"`   // day at AnchorAtMs; re-set when time scale changes
-	AnchorAtMs  int64  `json:"anchor_at_ms"` // 0 means StartedAt
+	AnchorDay   int    `json:"anchor_day"`             // day at AnchorAtMs; re-set when time scale changes
+	AnchorAtMs  int64  `json:"anchor_at_ms"`           // 0 means StartedAt
+	PausedAtMs  int64  `json:"paused_at_ms,omitempty"` // wall-clock time the run was paused; 0 = running
 	CurrentDay  int    `json:"current_day"`
 	SlotsLeft   int    `json:"slots_left"` // attention slots remaining today
 	Status      string `json:"status"`     // active | exited
@@ -153,9 +159,19 @@ type Run struct {
 // LogEntry is a narrated moment. This is what the player reads.
 type LogEntry struct {
 	Day    int    `json:"day"`
-	Kind   string `json:"kind"` // narration | event | system
-	Text   string `json:"text"`
+	Kind   string `json:"kind"` // narration | event | system | look
+	Text   string `json:"text"` // full joined prose: setup, then Outcome if rolled
 	Source string `json:"source,omitempty"`
+
+	// Beat fields, set on moves (Kind "narration") and looks (Kind "look").
+	Watch    int      `json:"watch"`
+	Action   string   `json:"action,omitempty"`   // the player's words, verbatim
+	About    string   `json:"about,omitempty"`    // text of the paper taken up
+	Headline string   `json:"headline,omitempty"` // at most 8 words; the stamp
+	Outcome  string   `json:"outcome,omitempty"`  // the rolled branch's own prose
+	Rolled   bool     `json:"rolled,omitempty"`   // len(Outcomes) >= 2
+	Cost     int      `json:"cost,omitempty"`
+	Changes  []string `json:"changes,omitempty"` // chip strings, already formatted
 }
 
 // SlotsPerDay is how many attention slots a day has. Every action costs >= 1.
@@ -201,9 +217,12 @@ type PlayerView struct {
 	Todos         []Todo         `json:"todos"`
 	KnownRisks    []string       `json:"known_risks"` // labels of discovered checklist items
 	Log           []LogEntry     `json:"log"`
+	Exit          *Exit          `json:"exit,omitempty"` // set once the run has ended
 }
 
-// View projects the run into what the player may see.
+// View projects the run into what the player may see. It is leak-safe: NPC
+// disposition and source, the stored (risk-embedding) todo id, and any log
+// or todo source other than a plugin's own name never leave this method.
 func (r *Run) View() PlayerView {
 	v := PlayerView{
 		RunID:         r.ID,
@@ -215,8 +234,15 @@ func (r *Run) View() PlayerView {
 		PinnedMetrics: map[string]int{},
 		Entity:        r.World.Entity,
 		Users:         r.World.Users,
-		KnownNPCs:     r.NPCs,
-		Log:           r.Log,
+	}
+	for _, n := range r.NPCs {
+		n.Disposition = 0
+		n.Source = ""
+		v.KnownNPCs = append(v.KnownNPCs, n)
+	}
+	for _, e := range r.Log {
+		e.Source = playerSource(e.Source)
+		v.Log = append(v.Log, e)
 	}
 	for _, m := range r.World.PinnedMetrics {
 		if m == "money" {
@@ -226,15 +252,53 @@ func (r *Run) View() PlayerView {
 		}
 		v.PinnedMetrics[m] = r.World.Metrics[m]
 	}
-	for _, t := range r.Todos {
-		if !t.Done && !t.Dismissed {
-			v.Todos = append(v.Todos, t)
+	for i, t := range r.Todos {
+		if t.Done || t.Dismissed {
+			continue
 		}
+		t.ID = "t" + strconv.Itoa(i)
+		t.Source = playerSource(t.Source)
+		v.Todos = append(v.Todos, t)
 	}
 	for _, ri := range r.Risks {
 		if ri.Discovered {
 			v.KnownRisks = append(v.KnownRisks, ri.Label)
 		}
 	}
+	v.Exit = r.Exit
 	return v
+}
+
+// playerSource keeps only a plugin's own name; "llm", "risk:<id>", "missed"
+// and anything else that would name an internal source is dropped.
+func playerSource(s string) string {
+	if strings.HasPrefix(s, "plugin:") {
+		return s
+	}
+	return ""
+}
+
+// Rupees formats an amount with Indian digit grouping (##,##,###), no symbol.
+func Rupees(n int64) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := strconv.FormatInt(n, 10)
+	if len(s) > 3 {
+		head, tail := s[:len(s)-3], s[len(s)-3:]
+		var parts []string
+		for len(head) > 2 {
+			parts = append([]string{head[len(head)-2:]}, parts...)
+			head = head[:len(head)-2]
+		}
+		if head != "" {
+			parts = append([]string{head}, parts...)
+		}
+		s = strings.Join(parts, ",") + "," + tail
+	}
+	if neg {
+		return "-" + s
+	}
+	return s
 }

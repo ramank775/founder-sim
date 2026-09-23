@@ -23,6 +23,14 @@ import (
 
 func newTestServer(t *testing.T) (*httptest.Server, *game.Service) {
 	t.Helper()
+	return newTestServerClient(t, func(llm.Config) llm.Client { return &llm.Fake{} })
+}
+
+// newTestServerClient is newTestServer with an injectable model client, for
+// tests that need to hold a model call open (e.g. to race a second write
+// against a move in flight).
+func newTestServerClient(t *testing.T, newClient func(llm.Config) llm.Client) (*httptest.Server, *game.Service) {
+	t.Helper()
 	st, err := store.OpenFileStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +48,7 @@ func newTestServer(t *testing.T) (*httptest.Server, *game.Service) {
 	a := &auth.Auth{Store: st, Sender: auth.LogSender{}, BaseURL: ts.URL, DevEcho: true}
 	now := int64(1_000_000)
 	g := &game.Service{Store: st, KB: base, Plugins: reg,
-		NewClient: func(llm.Config) llm.Client { return &llm.Fake{} },
+		NewClient: newClient,
 		Now:       func() int64 { return now },
 	}
 	srv, err := New(a, g, cipher, bridge.NewHub(), true)
@@ -134,6 +142,10 @@ func TestWholeLoop(t *testing.T) {
 	if strings.Contains(body, "money <b>") {
 		t.Fatal("money shown without pin")
 	}
+	// Watches bind attention to the time of day (docs/GAME_SCREEN.md §8): the
+	// act above played into Morning (watch 0), so a look needs real time to
+	// reach Afternoon (watch 1) before another watch is free.
+	g.Now = func() int64 { return 1_000_000 + 2_600 }
 	_, body = post(t, c, runURL+"/balance", nil, true)
 	if !strings.Contains(body, "₹6,00,000") || !strings.Contains(body, "slots left <b>2</b>") {
 		t.Fatalf("balance check wrong:\n%s", body)
@@ -155,7 +167,7 @@ func TestWholeLoop(t *testing.T) {
 
 	// Advance the clock two days: reminder fires, notepad metric appears.
 	g.Now = func() int64 { return 1_000_000 + 2*10_000 }
-	_, body = get(t, c, runURL)
+	_, body = get(t, c, runURL+"/classic")
 	if !strings.Contains(body, "Reminder you set: chase the agency") {
 		t.Fatalf("reminder did not fire:\n%s", body)
 	}
@@ -163,8 +175,8 @@ func TestWholeLoop(t *testing.T) {
 		t.Fatalf("clock did not advance / slots not reset:\n%s", body)
 	}
 
-	// Ignore the todo; the engine remembers.
-	m = regexp.MustCompile(`/todo/(todo-[^/"]+)/dismiss`).FindStringSubmatch(body)
+	// Let a paper go; the engine remembers.
+	m = regexp.MustCompile(`/todo/(t\d+)/dismiss`).FindStringSubmatch(body)
 	if m == nil {
 		t.Fatalf("no todo to dismiss:\n%s", body)
 	}

@@ -118,7 +118,10 @@ func TestTurnThroughBridgeToLocalModel(t *testing.T) {
 		t.Fatalf("classification did not come from the local model: %s", rec.Run.Player.Segment)
 	}
 
-	// Revoke the token: the bridge's next poll is rejected and turns fail cleanly.
+	// Revoke the token: the bridge's next poll is rejected and turns fail
+	// cleanly. Move into a later watch first so the failure is the bridge
+	// being gone, not the previous action's watch still being spent.
+	g.Now = func() int64 { return 1_000_000 + 1_000_000 }
 	post(t, c, ts.URL+"/settings/bridge-token", url.Values{"revoke": {"1"}}, false)
 	srv.Hub.StaleAfter = time.Millisecond
 	time.Sleep(5 * time.Millisecond)
