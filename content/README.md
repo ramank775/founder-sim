@@ -17,6 +17,7 @@ b2b_saas/  b2c/  deep_tech/   segment-specific
   friction.jsonl         "person behind the counter" event templates
   archetypes.jsonl       NPC sketches
   scenes.jsonl           scenario cards from the story bible
+  aliases.jsonl          query-expansion terms (common/ only, see below)
 ```
 
 One JSON object per line. Lines starting with `#` or `//` are ignored. A record's own `segment` array overrides the directory it sits in.
@@ -64,6 +65,21 @@ Scene (a situation, never a script):
  "kb_topics":["life"],"source":"raman:klixa"}
 ```
 
+Alias (query-expansion term, `content/common/aliases.jsonl` only):
+
+```json
+{"term":"accountant","topics":["compliance","tax"],"process":""}
+```
+
+The narrator's retrieval (`kb.Base.FactsForQuery`/`ScenesFor`/`ProcessesFor`) scores facts,
+scenes and friction against the founder's free-text action with BM25, plus a link graph over
+`fact.used_by`, `scene.kb_topics` and `friction.process`. Aliases fill the gap BM25 can't: a
+paraphrase that shares no words with the content ("speak to an accountant") still needs to
+land on what "compliance"/"tax" already say. `term` is matched against the action text (a
+single word after light stemming, a phrase as a substring); `topics` must be topics that
+appear on some fact, `process` must be a process that appears on some friction record (or
+empty). No provenance field — an alias isn't a claim, it's a synonym.
+
 ## Publishing
 
 ```sh
@@ -73,7 +89,7 @@ go run ./cmd/founder-sim-content build ./content -o content.bundle.json
 founder-sim serve -content content.bundle.json
 ```
 
-The bundle carries a hash; the server logs it at startup so you know which content a run was played against. The bundle's `index` field is reserved for a precomputed retrieval index (embeddings) so the engine never computes one at runtime; `FactsFor` uses keyword scoring until that exists.
+The bundle carries a hash; the server logs it at startup so you know which content a run was played against. The bundle's `index` field is reserved for a precomputed retrieval index (embeddings); nothing writes it yet. Retrieval runs on an in-memory BM25 + link-graph index built once from the loaded content (see `kb/index.go`), which is enough at this corpus size (~100 records) — embeddings would earn their place at a much larger corpus, or once a player's own chat endpoint exposes one to compute it against.
 
 ## Story pipeline
 

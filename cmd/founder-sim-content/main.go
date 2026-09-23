@@ -60,8 +60,8 @@ func main() {
 		if err := os.WriteFile(*out, raw, 0o644); err != nil {
 			fail(err)
 		}
-		fmt.Printf("wrote %s: %s v%s hash %s (%d facts, %d risks, %d friction, %d archetypes, %d scenes)\n",
-			*out, b.Manifest.Name, b.Manifest.Version, b.Hash, len(b.Facts), len(b.Risks), len(b.Friction), len(b.Archetypes), len(b.Scenes))
+		fmt.Printf("wrote %s: %s v%s hash %s (%d facts, %d risks, %d friction, %d archetypes, %d scenes, %d aliases)\n",
+			*out, b.Manifest.Name, b.Manifest.Version, b.Hash, len(b.Facts), len(b.Risks), len(b.Friction), len(b.Archetypes), len(b.Scenes), len(b.Aliases))
 	case "stats":
 		b, err := kb.LoadDir(dir)
 		if err != nil {
@@ -78,7 +78,7 @@ func main() {
 			prov["friction/"+f.Provenance]++
 		}
 		fmt.Printf("%s v%s as of %s\n", b.Manifest.Name, b.Manifest.Version, b.Manifest.AsOf)
-		fmt.Printf("facts %d, risks %d, friction %d, archetypes %d, scenes %d\n", len(b.Facts), len(b.Risks), len(b.Friction), len(b.Archetypes), len(b.Scenes))
+		fmt.Printf("facts %d, risks %d, friction %d, archetypes %d, scenes %d, aliases %d\n", len(b.Facts), len(b.Risks), len(b.Friction), len(b.Archetypes), len(b.Scenes), len(b.Aliases))
 		for k, v := range prov {
 			fmt.Printf("  %-20s %d\n", k, v)
 		}

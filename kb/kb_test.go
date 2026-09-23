@@ -41,7 +41,7 @@ func TestContentTreeIsValid(t *testing.T) {
 	if len(facts) != 3 || facts[0].Topic != "gst" {
 		t.Fatalf("FactsFor ranking wrong: %+v", facts)
 	}
-	if len(b.ScenesFor(engine.SegmentB2BSaaS, "ideation", 0)) < 3 {
+	if len(b.ScenesFor(engine.SegmentB2BSaaS, "ideation", "", 0)) < 3 {
 		t.Fatal("expected ideation scenes")
 	}
 	if len(b.FrictionFor("gst_registration")) == 0 {

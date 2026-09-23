@@ -1,0 +1,20 @@
+{"term":"accountant","topics":["compliance","tax"],"process":""}
+{"term":"accountants","topics":["compliance","tax"],"process":""}
+{"term":"chartered accountant","topics":["compliance","tax"],"process":""}
+{"term":"ca","topics":["compliance","tax"],"process":""}
+{"term":"register","topics":["incorporation","registration"],"process":"company_name_approval"}
+{"term":"incorporate","topics":["incorporation"],"process":"company_name_approval"}
+{"term":"llp","topics":["incorporation"],"process":"company_name_approval"}
+{"term":"current account","topics":["incorporation"],"process":"bank_account"}
+{"term":"bank account","topics":["incorporation"],"process":"bank_account"}
+{"term":"bank","topics":["incorporation"],"process":"bank_account"}
+{"term":"file returns","topics":["gst","tax"],"process":"any_government_portal"}
+{"term":"returns","topics":["gst","tax"],"process":""}
+{"term":"payment gateway","topics":["payments"],"process":"gateway_kyc"}
+{"term":"razorpay","topics":["payments"],"process":"gateway_kyc"}
+{"term":"udyam","topics":["registration"],"process":""}
+{"term":"msme","topics":["registration"],"process":""}
+{"term":"agency","topics":["build_market"],"process":"agency"}
+{"term":"freelancer","topics":["build_market"],"process":"agency"}
+{"term":"developer","topics":["build_market"],"process":"agency"}
+{"term":"hire","topics":["build_market"],"process":"agency"}

@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/ramank775/founder-sim/engine"
 )
@@ -127,6 +128,16 @@ type Scene struct {
 	Source       string   `json:"source,omitempty"` // "raman:klixa" etc. — where the beat came from
 }
 
+// Alias expands a query term to knowledge-base topics and/or a friction
+// process, so a paraphrase the content was never written with ("speak to an
+// accountant") retrieves what the corresponding term would ("compliance",
+// "tax"). Content, not code (CLAUDE.md rule 8): content/common/aliases.jsonl.
+type Alias struct {
+	Term    string   `json:"term"`
+	Topics  []string `json:"topics,omitempty"`
+	Process string   `json:"process,omitempty"`
+}
+
 // Manifest names and dates a content set.
 type Manifest struct {
 	Name    string `json:"name"`
@@ -142,16 +153,39 @@ type Bundle struct {
 	Friction   []Friction  `json:"friction"`
 	Archetypes []Archetype `json:"archetypes"`
 	Scenes     []Scene     `json:"scenes"`
+	Aliases    []Alias     `json:"aliases,omitempty"`
 	// Hash is over the sorted record ids and bodies; the server logs it so
 	// you know which content a run was played against.
 	Hash string `json:"hash"`
-	// Index is reserved for a precomputed retrieval index (embeddings).
-	// Empty in v1; FactsFor uses keyword scoring.
+	// Index is reserved for a precomputed retrieval index (embeddings), not
+	// computed by this build. The in-memory BM25 + link-graph index in
+	// index.go covers retrieval for now; embeddings would earn their place
+	// once the corpus outgrows what BM25+graph can rank (thousands of
+	// records, or facts that paraphrase each other with no shared words at
+	// all) or once a segment's chat endpoint exposes one to compute this
+	// against — a player brings their own endpoint, which may have no
+	// embeddings API, so the engine cannot assume one exists.
 	Index json.RawMessage `json:"index,omitempty"`
 }
 
-// Base is what the engine queries.
-type Base struct{ B Bundle }
+// Base is what the engine queries. idx is the lazily-built retrieval index
+// (BM25 + link graph, see index.go); built on first query, rebuilt if Merge
+// adds content afterwards.
+type Base struct {
+	B Bundle
+
+	idxMu sync.Mutex
+	idx   *searchIndex
+}
+
+func (b *Base) index() *searchIndex {
+	b.idxMu.Lock()
+	defer b.idxMu.Unlock()
+	if b.idx == nil {
+		b.idx = buildIndex(&b.B)
+	}
+	return b.idx
+}
 
 // ---------- loading ----------
 
@@ -280,8 +314,13 @@ func readJSONL(path, kind string, segs []string, b *Bundle) error {
 				}
 				b.Scenes = append(b.Scenes, r)
 			}
+		case "aliases":
+			var r Alias
+			if err = json.Unmarshal([]byte(raw), &r); err == nil {
+				b.Aliases = append(b.Aliases, r)
+			}
 		default:
-			return fmt.Errorf("%s: unknown record kind %q (want facts, risks, friction, archetypes, scenes)", path, kind)
+			return fmt.Errorf("%s: unknown record kind %q (want facts, risks, friction, archetypes, scenes, aliases)", path, kind)
 		}
 		if err != nil {
 			return fmt.Errorf("%s:%d: %w", path, line, err)
@@ -299,6 +338,7 @@ func hashBundle(b *Bundle) string {
 	_ = enc.Encode(b.Friction)
 	_ = enc.Encode(b.Archetypes)
 	_ = enc.Encode(b.Scenes)
+	_ = enc.Encode(b.Aliases)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
@@ -309,6 +349,7 @@ func Compile(b *Bundle) *Bundle {
 	sort.Slice(b.Friction, func(i, j int) bool { return b.Friction[i].ID < b.Friction[j].ID })
 	sort.Slice(b.Archetypes, func(i, j int) bool { return b.Archetypes[i].ID < b.Archetypes[j].ID })
 	sort.Slice(b.Scenes, func(i, j int) bool { return b.Scenes[i].ID < b.Scenes[j].ID })
+	sort.Slice(b.Aliases, func(i, j int) bool { return b.Aliases[i].Term < b.Aliases[j].Term })
 	b.Hash = hashBundle(b)
 	return b
 }
@@ -413,6 +454,31 @@ func Validate(b *Bundle) []error {
 			}
 		}
 	}
+	factTopics := map[string]bool{}
+	for _, f := range b.Facts {
+		factTopics[strings.ToLower(f.Topic)] = true
+	}
+	fricProcs := map[string]bool{}
+	for _, f := range b.Friction {
+		fricProcs[strings.ToLower(f.Process)] = true
+	}
+	for _, a := range b.Aliases {
+		if a.Term == "" {
+			add("alias record with empty term")
+			continue
+		}
+		if len(a.Topics) == 0 && a.Process == "" {
+			add("alias %q: needs at least one topic or a process", a.Term)
+		}
+		for _, t := range a.Topics {
+			if !factTopics[strings.ToLower(t)] {
+				add("alias %q: unknown topic %q", a.Term, t)
+			}
+		}
+		if a.Process != "" && !fricProcs[strings.ToLower(a.Process)] {
+			add("alias %q: unknown process %q", a.Term, a.Process)
+		}
+	}
 	return errs
 }
 
@@ -423,6 +489,13 @@ func (b *Base) Merge(o Bundle) {
 	b.B.Friction = append(b.B.Friction, o.Friction...)
 	b.B.Archetypes = append(b.B.Archetypes, o.Archetypes...)
 	b.B.Scenes = append(b.B.Scenes, o.Scenes...)
+	b.B.Aliases = append(b.B.Aliases, o.Aliases...)
+	// ponytail: drop-and-rebuild rather than an incremental index update;
+	// Merge only runs at startup (plugin content packs) before any query,
+	// so the rebuild's cost is paid once, not per request.
+	b.idxMu.Lock()
+	b.idx = nil
+	b.idxMu.Unlock()
 }
 
 // ---------- queries ----------
@@ -454,8 +527,9 @@ func (b *Base) RisksFor(seg engine.Segment) []engine.RiskItem {
 	return out
 }
 
-// FactsFor ranks facts for a segment/chapter/keywords. Keyword scoring in
-// v1; a bundle Index (embeddings) can replace this without changing callers.
+// FactsFor ranks facts for a segment/chapter/topic-tags a caller already
+// has in hand. FactsForQuery is the sibling for free text (the narrator's
+// grounding); this one stays for a caller that starts from tags, not prose.
 func (b *Base) FactsFor(seg engine.Segment, chapter string, tags []string, max int) []Fact {
 	var out []Fact
 	for _, f := range b.B.Facts {
@@ -490,17 +564,78 @@ func (b *Base) FactsFor(seg engine.Segment, chapter string, tags []string, max i
 	return out
 }
 
-// ScenesFor returns eligible scenario cards for a chapter.
-func (b *Base) ScenesFor(seg engine.Segment, chapter string, max int) []Scene {
-	var out []Scene
-	for _, s := range b.B.Scenes {
+// ScenesFor returns eligible scenario cards for a chapter, ranked by
+// relevance to query (BM25 + graph, see index.go). An empty query leaves
+// them in file order, so a caller with nothing to rank against still gets a
+// stable, sensible list.
+func (b *Base) ScenesFor(seg engine.Segment, chapter, query string, max int) []Scene {
+	_, sceneScores, _ := b.index().scores(&b.B, query)
+	type cand struct {
+		i     int
+		score float64
+	}
+	var out []cand
+	for i, s := range b.B.Scenes {
 		if s.Chapter == chapter && inSegment(s.Segment, seg) {
-			out = append(out, s)
+			out = append(out, cand{i, sceneScores[i]})
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].score > out[j].score })
 	if max > 0 && len(out) > max {
 		out = out[:max]
 	}
+	res := make([]Scene, len(out))
+	for j, c := range out {
+		res[j] = b.B.Scenes[c.i]
+	}
+	return res
+}
+
+// FactsForQuery ranks facts by relevance to free text (typically the
+// founder's action): BM25 over claim/topic/tags, an exact-topic boost from
+// aliases.jsonl expansion, and a 1-hop graph boost from scenes and friction
+// the same query matches, then the segment/chapter bonus FactsFor uses.
+func (b *Base) FactsForQuery(seg engine.Segment, chapter, query string, max int) []Fact {
+	factScores, _, _ := b.index().scores(&b.B, query)
+	type cand struct {
+		i     int
+		score float64
+	}
+	var out []cand
+	for i, f := range b.B.Facts {
+		if !inSegment(f.Segment, seg) {
+			continue
+		}
+		s := factScores[i]
+		if len(f.Segment) > 0 {
+			s += 2 // segment-specific beats generic, as FactsFor does
+		}
+		if f.Chapter == chapter {
+			s += 2
+		}
+		out = append(out, cand{i, s})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].score > out[j].score })
+	if max > 0 && len(out) > max {
+		out = out[:max]
+	}
+	res := make([]Fact, len(out))
+	for j, c := range out {
+		res[j] = b.B.Facts[c.i]
+	}
+	return res
+}
+
+// ProcessesFor returns the friction processes a free-text query hints at,
+// via aliases.jsonl (e.g. "current account" -> bank_account). Sorted and
+// deduped, so it does not depend on alias file order.
+func (b *Base) ProcessesFor(query string) []string {
+	_, _, procs := b.index().expand(query)
+	out := make([]string, 0, len(procs))
+	for p := range procs {
+		out = append(out, p)
+	}
+	sort.Strings(out)
 	return out
 }
 
