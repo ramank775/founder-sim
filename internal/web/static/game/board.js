@@ -1,7 +1,7 @@
 // board.js — the board itself: today's four watches, cards, the slot, and
 // the Came-up pile. docs/GAME_SCREEN.md §2-§3, §5, §7. The HUD and run line
 // live in hud.js.
-import { html, useEffect, useRef, useState } from "./dom.js";
+import { html, useEffect, useRef, useState, Fragment } from "./dom.js";
 import { postJSON } from "./api.js";
 import {
   WATCH_NAMES,
@@ -69,12 +69,17 @@ function Card({ beat, ctx, isLatest, isRevealing }) {
     ? all.slice(0, shown).join(" ")
     : [setup.join(" "), outcome.join(" ")].filter(Boolean).join(" ");
 
+  // The article's own onClick (tap anywhere on the card, §3.5) stays; the
+  // button below adds no handler of its own and simply lets its native click
+  // (which Enter/Space already fire on a <button>) bubble up to it, so a
+  // collapsed past-day card's headline becomes keyboard- and
+  // screen-reader-reachable without a second, conflicting toggle (finding).
   return html`<article
     class="card ${expanded ? "" : "collapsed"} ${revealNow ? "landing" : ""}"
     onClick=${() => (stillRevealing ? finish() : setManual((v) => !v))}
   >
     <h4 class="stamp ${beat.rolled ? "rolled" : ""}" style=${{ "--rot": beat.rolled ? "2deg" : "0deg" }}>
-      ${beat.headline}
+      <button type="button" class="stamp-btn" aria-expanded=${expanded}>${beat.headline}</button>
     </h4>
     ${expanded
       ? html`${beat.action ? html`<p class="action">${beat.action}</p>` : null}
@@ -133,7 +138,7 @@ function Slot({ ctx, w, restore }) {
         draft.watches.value = 0;
         ctx.saveDraft();
       } else {
-        ctx.announce(res.error || "That didn't go through.");
+        ctx.announceError(res.error || "That didn't go through.");
       }
     } catch (e) {
       ctx.setNetError(true);
@@ -202,7 +207,15 @@ function UnderWayCard({ acting, ctx }) {
 
 // ---------- one watch row (§2, §6) ----------
 
-function WatchRow({ ctx, w, active, hasActiveMove, boardDay }) {
+// WatchRow draws one watch of a day's board. `past` marks a day the player
+// explicitly stepped back to from the run line (§12 build step 5): dimmed,
+// with a "Today" button above the board. `readOnly` is broader — any board
+// that is not showing state.day right now, which also covers a beat
+// revealing from a day dawn has already moved past (Board's own boardDay
+// fallback) — and is what actually gates today's live mechanics: no fuse, no
+// slot, no under-way card, and an unplayed watch reads as gone rather than
+// ahead, since "ahead" only means something on the live day (finding).
+function WatchRow({ ctx, w, active, boardDay, past, readOnly }) {
   const state = ctx.state.value;
   const beats = ctx.beats.value.filter((b) => b.day === boardDay);
   const acting = state.acting;
@@ -218,24 +231,25 @@ function WatchRow({ ctx, w, active, hasActiveMove, boardDay }) {
   let body = null;
   let rowClass = "";
   let srExtra = "";
+  const isActive = !readOnly && w === active;
 
   if (covering) {
     rowClass = "covered";
     body = html`<div class="bar" aria-hidden="true"></div>`;
     srExtra = `${WATCH_NAMES[w]}, taken by the move above`;
-  } else if (acting && acting.error === "" && acting.watch === w) {
+  } else if (!readOnly && acting && acting.error === "" && acting.watch === w) {
     body = html`<${UnderWayCard} acting=${acting} ctx=${ctx} />`;
   } else if (primary) {
     body = html`<${Card}
       beat=${primary}
       ctx=${ctx}
-      isLatest=${primary.n === latestPrimaryN}
-      isRevealing=${ctx.revealing.value === primary.n}
+      isLatest=${!past && primary.n === latestPrimaryN}
+      isRevealing=${!past && ctx.revealing.value === primary.n}
     />`;
-  } else if (w === active) {
+  } else if (isActive) {
     const restore = acting && acting.error !== "" && acting.watch === w ? acting : null;
     body = html`<${Slot} ctx=${ctx} w=${w} restore=${restore} />`;
-  } else if (w < active) {
+  } else if (readOnly || w < active) {
     rowClass = "gone";
     srExtra = `${WATCH_NAMES[w]}, gone`;
   } else {
@@ -245,15 +259,19 @@ function WatchRow({ ctx, w, active, hasActiveMove, boardDay }) {
   return html`<li class="watch ${rowClass}">
     <h3>
       ${WATCH_LABELS[w]}
-      ${w === active
-        ? html`<span class="fuse" role="timer">
-            <span class="fuse-fill" style=${{ width: `${fuseForWatch(state.clock, ctx.serverNowMs(), w) * 100}%` }}></span>
+      ${isActive
+        ? html`<${Fragment}>
+            <span class="fuse" role="timer">
+              <span class="fuse-fill" style=${{ width: `${fuseForWatch(state.clock, ctx.serverNowMs(), w) * 100}%` }}></span>
+            </span>
             <span class="fuse-time">${formatCountdown(ctx.countdownFor(w), w)}</span>
-          </span>`
+          </${Fragment}>`
         : null}
     </h3>
     ${srExtra ? html`<span class="sr-only">${srExtra}</span>` : null}
-    ${side.map((b) => html`<p class="arrival">◆ ${b.text || b.setup}</p>`)}
+    ${side.map(
+      (b, i) => html`<p class="arrival" style=${{ "--i": i }} key=${b.n}>◆ ${b.setup}${b.from ? html`<span class="muted"> · ${b.from}</span>` : null}</p>`
+    )}
     ${body}
   </li>`;
 }
@@ -262,17 +280,33 @@ export function Board({ ctx }) {
   const state = ctx.state.value;
   if (!state) return null;
   const active = ctx.activeWatch();
-  const hasActiveMove = !!(state.acting && state.acting.error === "");
   // While a beat is revealing, draw the board for that beat's day: a move
   // played late in a watch (or with a slow model) can land after dawn has
   // already moved state.day on, and would otherwise never appear (finding).
   const revBeat = ctx.revealing.value >= 0 ? ctx.beats.value.find((b) => b.n === ctx.revealing.value) : null;
-  const boardDay = revBeat ? revBeat.day : state.day;
-  return html`<ol class="board ${state.clock.paused ? "paused" : ""}">
-    ${[0, 1, 2, 3].map(
-      (w) => html`<${WatchRow} ctx=${ctx} w=${w} active=${active} hasActiveMove=${hasActiveMove} boardDay=${boardDay} />`
-    )}
-  </ol>`;
+  const viewing = ctx.viewedDay.value;
+  const past = viewing != null && viewing !== state.day;
+  const boardDay = past ? viewing : revBeat ? revBeat.day : state.day;
+  // readOnly is broader than past (see WatchRow): also true while revealing
+  // a beat whose day dawn has since moved past, even though the player never
+  // stepped back (finding).
+  const readOnly = boardDay !== state.day;
+  // .board-wrap, not .board, is the grid child game.css places in the left
+  // column at >=1024px — the past-day bar needed a place above the <ol>
+  // without moving it out from under that placement (finding).
+  return html`<div class="board-wrap">
+    ${past
+      ? html`<div class="past-bar">
+          <strong>Day ${boardDay}</strong>
+          <button type="button" class="ghost" onClick=${() => (ctx.viewedDay.value = null)}>Today</button>
+        </div>`
+      : null}
+    <ol class="board ${state.clock.paused ? "paused" : ""} ${past ? "past" : ""}" aria-label=${past ? `Day ${boardDay}, read-only` : `Day ${boardDay}`}>
+      ${[0, 1, 2, 3].map(
+        (w) => html`<${WatchRow} ctx=${ctx} w=${w} active=${active} boardDay=${boardDay} past=${past} readOnly=${readOnly} />`
+      )}
+    </ol>
+  </div>`;
 }
 
 // ---------- came up pile (§5, §7) ----------
@@ -286,13 +320,17 @@ export function Pile({ ctx }) {
     const seq = ctx.beginRequest();
     const res = await postJSON(`/api/run/${ctx.runId}/todo`, { id, action: "let_go" });
     if (res.ok) ctx.applyResponse(res.data, seq);
-    else ctx.announce(res.error || "Could not let that go.");
+    else ctx.announceError(res.error || "Could not let that go.");
   }
 
   function takeUp(p) {
     if (hasActiveMove) return;
     ctx.draft.about.value = p.id;
-    ctx.slotInputRef.current && ctx.slotInputRef.current.focus();
+    // A past day may have no Slot mounted at all; return to today first (or
+    // the paper is silently attached with nothing visible happening), then
+    // focus once that render has landed (finding).
+    ctx.viewedDay.value = null;
+    requestAnimationFrame(() => ctx.slotInputRef.current && ctx.slotInputRef.current.focus());
   }
 
   return html`<section class="pile">

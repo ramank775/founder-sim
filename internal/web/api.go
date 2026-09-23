@@ -201,8 +201,12 @@ type apiState struct {
 	Acting        *apiActing     `json:"acting"`
 	Tools         []apiTool      `json:"tools"`
 	Exit          *engine.Exit   `json:"exit"`
-	KnownRisks    []string       `json:"known_risks,omitempty"`
-	Dev           *apiDev        `json:"dev,omitempty"`
+	// A pointer, not a plain slice: encoding/json's omitempty drops a
+	// zero-length slice whether or not it is nil, which would make an exited
+	// run with no discovered risks look pre-exit again (the key must be
+	// present, if empty, once the run has ended, and absent only before).
+	KnownRisks *[]string `json:"known_risks,omitempty"`
+	Dev        *apiDev   `json:"dev,omitempty"`
 }
 
 var beatKind = map[string]string{"narration": "move", "look": "look", "event": "arrival", "system": "system"}
@@ -307,9 +311,13 @@ func (s *Server) apiStateBody(rec *store.RunRecord, now int64, acting *game.Acti
 		devOut = &apiDev{Raw: dev.Raw, Rejected: rejected}
 	}
 
-	var knownRisks []string
+	var knownRisks *[]string
 	if view.Status == "exited" {
-		knownRisks = view.KnownRisks
+		kr := view.KnownRisks
+		if kr == nil {
+			kr = []string{}
+		}
+		knownRisks = &kr
 	}
 
 	return apiState{

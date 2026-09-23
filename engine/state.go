@@ -93,11 +93,13 @@ type NPC struct {
 	Source            string  `json:"source"`      // "player" | "engine" | plugin name
 }
 
-// PendingEvent is something the engine has scheduled to surface on DueDay.
+// PendingEvent is something the engine has scheduled to surface on DueDay,
+// at DueWatch or later that day.
 type PendingEvent struct {
 	ID          string  `json:"id"`
 	DueDay      int     `json:"due_day"`
-	Source      string  `json:"source"` // risk item id, npc id, plugin name, "llm"...
+	DueWatch    int     `json:"due_watch"` // 0..3; drawn from the run's RNG when scheduled
+	Source      string  `json:"source"`    // risk item id, npc id, plugin name, "llm"...
 	Description string  `json:"description"`
 	Probability float64 `json:"probability"` // chance it actually fires when due; 1 = certain
 	Fired       bool    `json:"fired"`
@@ -135,14 +137,19 @@ type Run struct {
 	Seed      int64  `json:"seed"`
 	StartedAt int64  `json:"started_at"` // unix ms, wall clock
 	// TimeScaleMs is real milliseconds per in-game day. Default 1 hour.
-	TimeScaleMs int64  `json:"time_scale_ms"`
-	AnchorDay   int    `json:"anchor_day"`             // day at AnchorAtMs; re-set when time scale changes
-	AnchorAtMs  int64  `json:"anchor_at_ms"`           // 0 means StartedAt
-	PausedAtMs  int64  `json:"paused_at_ms,omitempty"` // wall-clock time the run was paused; 0 = running
-	CurrentDay  int    `json:"current_day"`
-	SlotsLeft   int    `json:"slots_left"` // attention slots remaining today
-	Status      string `json:"status"`     // active | exited
-	Exit        *Exit  `json:"exit,omitempty"`
+	TimeScaleMs int64 `json:"time_scale_ms"`
+	AnchorDay   int   `json:"anchor_day"`             // day at AnchorAtMs; re-set when time scale changes
+	AnchorAtMs  int64 `json:"anchor_at_ms"`           // 0 means StartedAt
+	PausedAtMs  int64 `json:"paused_at_ms,omitempty"` // wall-clock time the run was paused; 0 = running
+	CurrentDay  int   `json:"current_day"`
+	// CurrentWatch is the last watch (0..3) of CurrentDay the world has
+	// resolved (risks, pending events, missed things); -1 means the day has
+	// dawned but no watch has resolved yet. It is distinct from SlotsLeft,
+	// which tracks the player's own moves, not the clock's progress.
+	CurrentWatch int    `json:"current_watch"`
+	SlotsLeft    int    `json:"slots_left"` // attention slots remaining today
+	Status       string `json:"status"`     // active | exited
+	Exit         *Exit  `json:"exit,omitempty"`
 
 	Player  Player         `json:"player"`
 	World   World          `json:"world"`
@@ -183,14 +190,15 @@ const DefaultTimeScaleMs int64 = 60 * 60 * 1000
 // NewRun creates a fresh active run at day 0 from a player profile.
 func NewRun(id string, seed int64, startedAt int64, p Player) *Run {
 	return &Run{
-		ID:          id,
-		Seed:        seed,
-		StartedAt:   startedAt,
-		TimeScaleMs: DefaultTimeScaleMs,
-		CurrentDay:  0,
-		SlotsLeft:   SlotsPerDay,
-		Status:      "active",
-		Player:      p,
+		ID:           id,
+		Seed:         seed,
+		StartedAt:    startedAt,
+		TimeScaleMs:  DefaultTimeScaleMs,
+		CurrentDay:   0,
+		CurrentWatch: -1,
+		SlotsLeft:    SlotsPerDay,
+		Status:       "active",
+		Player:       p,
 		World: World{
 			Money:   p.Savings,
 			Metrics: map[string]int{},

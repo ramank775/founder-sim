@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Fake is a deterministic stand-in: it lets the whole loop run with no
@@ -16,9 +17,21 @@ type Fake struct {
 	Calls []Request
 	// Script, if non-empty, is returned in order instead of the defaults.
 	Script []string
+	// Delay, if set (FOUNDER_SIM_FAKE_LLM_DELAY), is slept before answering,
+	// so the watch's fuse-is-the-wait pacing (docs/GAME_SCREEN.md §3.4) can be
+	// seen in dev without a real model. Zero value (the default in every
+	// test) answers at once.
+	Delay time.Duration
 }
 
-func (f *Fake) Complete(_ context.Context, req Request) (Response, error) {
+func (f *Fake) Complete(ctx context.Context, req Request) (Response, error) {
+	if f.Delay > 0 {
+		select {
+		case <-time.After(f.Delay):
+		case <-ctx.Done():
+			return Response{}, ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Calls = append(f.Calls, req)

@@ -50,6 +50,15 @@ Running log of choices made while building. The spec (SPEC.md) says what the gam
 
 **The run screen is a game, not a chat.** Raman rejected the phone/message-feed plan ("it's a GAME NOT A CHATBOT"). Three concepts were judged; the design is `docs/GAME_SCREEN.md` ("Four Watches"): a day is four watches that burn in real time, one move per watch in the player's own words, the model's latency is the watch fuse, a run line across the top is the storyline. The player may pause (explicit, server-side). Frontend is Preact + htm + signals vendored as ES modules, no build step; three.js was considered and rejected (nothing spatial).
 
+**Rule changes that came with the board** (docs/GAME_SCREEN.md §1, built 2026-09-24):
+- *Attention is bound to the time of day.* A slot is a watch (morning, afternoon, evening, night); each takes one move; a watch that passes unplayed is gone. `engine.StartWatch` is the knob if burning unplayed watches plays badly.
+- *No free "done".* A paper that came up closes when a move deals with it (taken up, or the narrator's `todo_close`); letting it go is free and remembered as a missed thing.
+- *Pause is explicit, server-side and total.* Nothing that costs a watch starts while paused; resume keeps the day, watch and minute. This amends "the clock always runs": it still runs while the player is away unless they paused.
+- *The world holds while a move is under way.* No watch or day resolves until the narrator answers, so a slow local model reads as the move taking time.
+- *The world moves within the day.* Catch-up walks (day, watch) pairs; pending events carry a hidden `DueWatch`; risk and missed-thing rolls are per watch at the same weekly/daily rates. Day 0 now resolves watch by watch too.
+- *`View()` is leak-safe*, which also changes what plugins see: NPC disposition and source are dropped, log/todo sources are kept only for `plugin:*`, todo ids are opaque `t{index}` (stored ids embed risk ids).
+- *Acts are asynchronous* (202, then poll). In-flight moves live in memory under one lock; a restart loses the move and spends no watch (the draft is kept in the browser). Moves into SQLite with the store.
+
 ## Open
 
 - Should plugins' LLM tools be able to inject text into the narrator's context (a "mentor" plugin)? Powerful; blurs "the game never tells you what to do".

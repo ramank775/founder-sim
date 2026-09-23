@@ -233,6 +233,7 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 		r.Pending = append(r.Pending, PendingEvent{
 			ID:          fmt.Sprintf("ev-%d-%d", r.CurrentDay, len(r.Pending)),
 			DueDay:      r.CurrentDay + pe.InDays,
+			DueWatch:    r.Between(0, 3),
 			Source:      src.String(),
 			Description: strings.TrimSpace(pe.Description),
 			Probability: clamp01(pe.Probability),
@@ -499,6 +500,12 @@ func (r *Run) applyDelta(d Delta, src Source) error {
 		}
 		ri.Discovered = true
 	case "exit":
+		// Only the founder ends a run (spec rule 7). coreOps above already
+		// blocks plugins; the LLM must be blocked here too, or a narrator
+		// reply carrying {"op":"exit",...} would end the run on its own.
+		if src.Kind != "engine" {
+			return fmt.Errorf("only the founder ends a run")
+		}
 		switch d.Text {
 		case "sold", "shutdown", "walked_away":
 		default:

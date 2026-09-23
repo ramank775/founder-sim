@@ -280,6 +280,40 @@ func TestClassicTurnRefusesWhilePaused(t *testing.T) {
 	}
 }
 
+// ---------- known_risks: absent before exit, present (even if empty) after (§10) ----------
+// (finding: a plain []string with omitempty drops a zero-length slice
+// whether or not it is nil, so an exit with no discovered risks looked
+// pre-exit again; apiState.KnownRisks is a *[]string so the pointer, not the
+// slice's length, is what omitempty sees.)
+
+func TestKnownRisksAbsentBeforeExitPresentAfter(t *testing.T) {
+	ts, _ := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "knownrisks@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	_, raw := apiGetRaw(t, c, ts.URL+"/api/run/"+runID)
+	if strings.Contains(raw, "known_risks") {
+		t.Fatalf("known_risks present before exit:\n%s", raw)
+	}
+
+	status, body := apiPost(t, c, ts.URL+"/api/run/"+runID+"/exit", map[string]any{"type": "walked_away", "note": ""})
+	if status != 200 {
+		t.Fatalf("exit: %d %v", status, body)
+	}
+	kr, ok := body["known_risks"]
+	if !ok {
+		t.Fatal("known_risks missing after exit (with zero discovered risks, it must still be present)")
+	}
+	if kr == nil {
+		t.Fatal("known_risks is null after exit, want []")
+	}
+	if arr, ok := kr.([]any); !ok || len(arr) != 0 {
+		t.Fatalf("known_risks after exit = %v, want []", kr)
+	}
+}
+
 // ---------- act loop: 202 -> acting -> landed beat with headline; 409 on repeat (§10) ----------
 
 func TestAPIActLandsAndRefusesSecondInSameWatch(t *testing.T) {
@@ -382,5 +416,43 @@ func TestAPIPauseBlocksActAndResumePreservesFraction(t *testing.T) {
 	fAfter := fractionOf(t, bResume["clock"].(map[string]any))
 	if math.Abs(fAfter-fBefore) > 1e-9 {
 		t.Fatalf("clock fraction changed across pause/resume: before=%v after=%v", fBefore, fAfter)
+	}
+}
+
+// ---------- balance and todo must refuse an ended run (§8, finding) ----------
+
+func TestBalanceAndTodoRefuseAfterExit(t *testing.T) {
+	ts, _ := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "endedrun@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	status, body := apiPost(t, c, ts.URL+"/api/run/"+runID+"/exit", map[string]any{"type": "walked_away", "note": ""})
+	if status != 200 {
+		t.Fatalf("exit: %d %v", status, body)
+	}
+	beforeStatus, beforeBody := apiGet(t, c, ts.URL+"/api/run/"+runID)
+	if beforeStatus != 200 {
+		t.Fatalf("GET after exit: %d", beforeStatus)
+	}
+	beforeBeats := beforeBody["beats"].([]any)
+
+	st, b := apiPost(t, c, ts.URL+"/api/run/"+runID+"/balance", map[string]any{})
+	if st != http.StatusConflict {
+		t.Fatalf("balance on an ended run: expected 409, got %d: %v", st, b)
+	}
+	st2, b2 := apiPost(t, c, ts.URL+"/api/run/"+runID+"/todo", map[string]any{"id": "t0", "action": "let_go"})
+	if st2 != http.StatusConflict {
+		t.Fatalf("todo let_go on an ended run: expected 409, got %d: %v", st2, b2)
+	}
+
+	afterStatus, afterBody := apiGet(t, c, ts.URL+"/api/run/"+runID)
+	if afterStatus != 200 {
+		t.Fatalf("GET after refused calls: %d", afterStatus)
+	}
+	afterBeats := afterBody["beats"].([]any)
+	if len(afterBeats) != len(beforeBeats) {
+		t.Fatalf("a refused call on an ended run still changed the beats: before=%d after=%d", len(beforeBeats), len(afterBeats))
 	}
 }

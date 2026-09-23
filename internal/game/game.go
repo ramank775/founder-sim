@@ -241,8 +241,14 @@ func (s *Service) Refresh(ctx context.Context, rec *store.RunRecord) ([]engine.D
 func (s *Service) catchUp(ctx context.Context, rec *store.RunRecord) []engine.DayReport {
 	reports := rec.Run.CatchUp(s.now())
 	for _, rep := range reports {
-		payload, _ := json.Marshal(plugin.DayPayload{Day: rep.Day})
-		s.fanOutHook(ctx, rec, plugin.HookDayAdvanced, payload)
+		// Only a report that actually crossed into a new day fans out
+		// day_advanced (plugin.go: "once per resolved day"); a report from a
+		// CatchUp call that only walked a watch within the day already
+		// current must not (finding).
+		if rep.Dawned {
+			payload, _ := json.Marshal(plugin.DayPayload{Day: rep.Day})
+			s.fanOutHook(ctx, rec, plugin.HookDayAdvanced, payload)
+		}
 		for _, ev := range rep.Fired {
 			pl, _ := json.Marshal(plugin.EventPayload{Source: pluginSource(ev.Source), Description: ev.Description})
 			s.fanOutHook(ctx, rec, plugin.HookEventFired, pl)
@@ -548,6 +554,9 @@ func (s *Service) Resume(ctx context.Context, runID string) (*store.RunRecord, e
 // watch, stamped with the amount, no model call.
 func (s *Service) Look(ctx context.Context, runID string) (*store.RunRecord, error) {
 	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		if rec.Run.Status != "active" {
+			return ErrEnded
+		}
 		if s.inFlight(runID) {
 			return ErrInFlight
 		}
@@ -565,6 +574,9 @@ func (s *Service) Look(ctx context.Context, runID string) (*store.RunRecord, err
 // paper attached to the move in flight.
 func (s *Service) LetGo(ctx context.Context, runID, id string) (*store.RunRecord, error) {
 	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		if rec.Run.Status != "active" {
+			return ErrEnded
+		}
 		idx, ok := engine.TodoIndex(id)
 		if !ok {
 			return ErrNoSuchPaper

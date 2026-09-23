@@ -11,6 +11,8 @@
 //	FOUNDER_SIM_MASTER_KEY   required for serve; encrypts player API keys at rest
 //	FOUNDER_SIM_BASE_URL     public URL used in magic links (default http://localhost:8080)
 //	FOUNDER_SIM_FAKE_LLM=1   use the built-in fake model (no key needed) for development
+//	FOUNDER_SIM_FAKE_LLM_DELAY  fake model sleeps this long before answering (Go duration, e.g. 20s);
+//	                            lets the watch's fuse-is-the-wait pacing be seen in dev
 //	FOUNDER_SIM_PLUGINS      comma-separated URLs of remote HTTP plugins to register
 package main
 
@@ -116,8 +118,16 @@ func serve(args []string) {
 
 	newClient := func(cfg llm.Config) llm.Client { return llm.NewOpenAICompat(cfg) }
 	if os.Getenv("FOUNDER_SIM_FAKE_LLM") == "1" {
-		log.Println("using the fake model: no real inference")
-		newClient = func(llm.Config) llm.Client { return &llm.Fake{} }
+		var fakeDelay time.Duration
+		if s := os.Getenv("FOUNDER_SIM_FAKE_LLM_DELAY"); s != "" {
+			d, err := time.ParseDuration(s)
+			if err != nil {
+				log.Fatalf("bad FOUNDER_SIM_FAKE_LLM_DELAY %q: %v", s, err)
+			}
+			fakeDelay = d
+		}
+		log.Printf("using the fake model: no real inference (delay=%s)", fakeDelay)
+		newClient = func(llm.Config) llm.Client { return &llm.Fake{Delay: fakeDelay} }
 	}
 
 	baseURL := os.Getenv("FOUNDER_SIM_BASE_URL")

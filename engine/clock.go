@@ -136,50 +136,94 @@ func (r *Run) SetTimeScale(nowMs int64, scaleMs int64) error {
 	return nil
 }
 
-// DayReport is what happened during one resolved day while the player was away.
+// DayReport is what happened during one resolved day while the player was
+// away. One report still covers the whole day; the world now resolves it
+// watch by watch, but plugin hooks only need the day's shape.
 type DayReport struct {
-	Day    int
+	Day int
+	// Dawned is true only for the report that actually crossed into Day (the
+	// dawn() call that started it), not for every CatchUp call that happens
+	// to resolve a watch on a day already begun. game.catchUp gates the
+	// day_advanced hook on this so a poll landing between two watch
+	// boundaries of the same day does not fan it out again (plugin.go §8:
+	// "once per resolved day").
+	Dawned bool
 	Fired  []PendingEvent
 	Risks  []RiskItem // checklist items that triggered
 	Missed []MissedThing
 	Bills  int64 // obligations deducted
 }
 
-// CatchUp advances the run to the day implied by nowMs, resolving each
-// intermediate day. It caps at MaxCatchUpDays so a run abandoned for a year
-// does not resolve 8,000 days on one request; the remainder is dropped and
-// the clock re-anchored. Returns one report per resolved day.
+// MaxCatchUpDays bounds batch resolution on return.
+const MaxCatchUpDays = 60
+
+// before reports whether (day, watch) is strictly earlier than (day2, watch2).
+func before(day, watch, day2, watch2 int) bool {
+	return day < day2 || (day == day2 && watch < watch2)
+}
+
+// CatchUp advances the run to the (day, watch) implied by nowMs, walking
+// every intermediate watch in order so pending events, risks and things the
+// player let slide surface in the watch they were due, not all at once at
+// dawn. It caps at MaxCatchUpDays so a run abandoned for a year does not
+// resolve thousands of days on one request; the remainder is dropped and the
+// clock re-anchored to the start of the cap day, with a system beat recorded.
+// Returns one report per day touched.
 func (r *Run) CatchUp(nowMs int64) []DayReport {
 	if r.Status != "active" {
 		return nil
 	}
-	target := r.DayAt(nowMs)
-	if target <= r.CurrentDay {
+	capped := false
+	if r.DayAt(nowMs)-r.CurrentDay > MaxCatchUpDays {
+		r.AnchorDay = r.CurrentDay + MaxCatchUpDays
+		// clockNow, not nowMs: while paused, nowMs may be later than the
+		// pause point (e.g. a move that was in flight when the player
+		// paused finally lands), and anchoring at raw nowMs would put the
+		// new anchor after PausedAtMs, making DayAt see negative elapsed
+		// time and fall back to the pre-cap CurrentDay (§8, finding).
+		r.AnchorAtMs = r.clockNow(nowMs)
+		capped = true
+	}
+	// Recomputed after any re-anchoring above, so a capped return targets the
+	// start of the cap day (watch 0) rather than the pre-cap moment.
+	targetDay, targetWatch := r.DayAt(nowMs), r.WatchAt(nowMs)
+	if !before(r.CurrentDay, r.CurrentWatch, targetDay, targetWatch) {
 		return nil
 	}
-	if target-r.CurrentDay > MaxCatchUpDays {
-		target = r.CurrentDay + MaxCatchUpDays
-		// re-anchor so the dropped days do not keep coming back
-		r.AnchorDay = target
-		r.AnchorAtMs = nowMs
-	}
+
 	var reports []DayReport
-	for r.CurrentDay < target {
-		r.CurrentDay++
-		reports = append(reports, r.resolveDay())
+	reportFor := func(day int) *DayReport {
+		if n := len(reports); n > 0 && reports[n-1].Day == day {
+			return &reports[n-1]
+		}
+		reports = append(reports, DayReport{Day: day})
+		return &reports[len(reports)-1]
+	}
+	for before(r.CurrentDay, r.CurrentWatch, targetDay, targetWatch) {
+		if r.CurrentWatch >= 3 {
+			r.CurrentDay++
+			r.CurrentWatch = -1
+			r.dawn(reportFor(r.CurrentDay))
+			continue
+		}
+		r.CurrentWatch++
+		r.resolveWatch(r.CurrentWatch, reportFor(r.CurrentDay))
+	}
+	if capped {
+		r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "system",
+			Text: "More days went by than anyone counted."})
 	}
 	return reports
 }
 
-// MaxCatchUpDays bounds batch resolution on return.
-const MaxCatchUpDays = 60
-
-// resolveDay runs everything that happens at the start of a new day.
-func (r *Run) resolveDay() DayReport {
-	rep := DayReport{Day: r.CurrentDay}
+// dawn runs everything that happens once, at the start of a new day: the
+// slot reset, month-end obligations, and papers left over from two days ago
+// becoming missed things.
+func (r *Run) dawn(rep *DayReport) {
+	rep.Dawned = true
 	r.SlotsLeft = SlotsPerDay
 
-	// 1. Monthly obligations never pause.
+	// Monthly obligations never pause.
 	if r.CurrentDay > 0 && r.CurrentDay%30 == 0 {
 		for _, o := range r.Player.MonthlyObligations {
 			r.World.Money -= o.Amount
@@ -191,66 +235,7 @@ func (r *Run) resolveDay() DayReport {
 		}
 	}
 
-	// 2. Pending events due today roll against their probability.
-	for i := range r.Pending {
-		ev := &r.Pending[i]
-		if ev.Fired || ev.DueDay > r.CurrentDay {
-			continue
-		}
-		ev.Fired = true // due events are consumed whether or not they fire
-		if r.Roll(ev.Probability) {
-			rep.Fired = append(rep.Fired, *ev)
-			r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "event", Text: ev.Description, Source: ev.Source})
-			r.Todos = append(r.Todos, Todo{
-				ID: fmt.Sprintf("todo-%d-%s", r.CurrentDay, ev.ID), Day: r.CurrentDay,
-				Text: ev.Description, Source: ev.Source,
-			})
-		}
-	}
-
-	// 3. Unticked risk items may surface. Weekly probability -> daily.
-	for i := range r.Risks {
-		ri := &r.Risks[i]
-		if ri.Ticked || ri.TriggerProbPerWeek <= 0 || !r.riskApplies(ri) {
-			continue
-		}
-		daily := 1 - math.Pow(1-clamp01(ri.TriggerProbPerWeek), 1.0/7.0)
-		if r.Roll(daily) {
-			ri.LastTriggeredDay = r.CurrentDay
-			ri.Discovered = true
-			rep.Risks = append(rep.Risks, *ri)
-			// The consequence is best or worst case; the engine rolls 50/50 in v1.
-			text := ri.BestCase
-			if r.Roll(0.5) {
-				text = ri.WorstCase
-			}
-			r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "event", Text: text, Source: "risk:" + ri.ID})
-			r.Todos = append(r.Todos, Todo{
-				ID: fmt.Sprintf("todo-%d-risk-%s", r.CurrentDay, ri.ID), Day: r.CurrentDay,
-				Text: text, Source: "risk:" + ri.ID,
-			})
-		}
-	}
-
-	// 4. Things the player ignored resurface, each with a small daily chance.
-	for i := range r.Missed {
-		m := &r.Missed[i]
-		if m.Resurfaced {
-			continue
-		}
-		age := r.CurrentDay - m.Day
-		if age < 3 {
-			continue
-		}
-		if r.Roll(0.08) {
-			m.Resurfaced = true
-			rep.Missed = append(rep.Missed, *m)
-			r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "event",
-				Text: "Something you let slide comes back: " + m.What, Source: "missed"})
-		}
-	}
-
-	// 5. Whatever was left undone yesterday becomes a missed thing.
+	// Whatever was left undone yesterday becomes a missed thing.
 	for i := range r.Todos {
 		t := &r.Todos[i]
 		if t.Done || t.Dismissed || t.Day >= r.CurrentDay-1 {
@@ -260,8 +245,77 @@ func (r *Run) resolveDay() DayReport {
 			r.Missed = append(r.Missed, MissedThing{Day: t.Day, What: t.Text})
 		}
 	}
+}
 
-	return rep
+// resolveWatch runs everything the world may do as watch w of the current
+// day is entered: pending events due by now fire, unticked risks may
+// surface, and things the player let slide may resurface. Weekly and daily
+// probabilities are converted to a per-watch rate (28 watches/week, 4/day)
+// so the same content numbers read the same regardless of the watch grain.
+func (r *Run) resolveWatch(w int, rep *DayReport) {
+	day := r.CurrentDay
+
+	// Pending events due by this watch roll against their probability.
+	for i := range r.Pending {
+		ev := &r.Pending[i]
+		if ev.Fired {
+			continue
+		}
+		if ev.DueDay > day || (ev.DueDay == day && ev.DueWatch > w) {
+			continue
+		}
+		ev.Fired = true // due events are consumed whether or not they fire
+		if r.Roll(ev.Probability) {
+			rep.Fired = append(rep.Fired, *ev)
+			r.Log = append(r.Log, LogEntry{Day: day, Kind: "event", Watch: w, Text: ev.Description, Source: ev.Source})
+			r.Todos = append(r.Todos, Todo{
+				ID: fmt.Sprintf("todo-%d-%s", day, ev.ID), Day: day,
+				Text: ev.Description, Source: ev.Source,
+			})
+		}
+	}
+
+	// Unticked risk items may surface. Weekly probability -> per-watch.
+	for i := range r.Risks {
+		ri := &r.Risks[i]
+		if ri.Ticked || ri.TriggerProbPerWeek <= 0 || !r.riskApplies(ri) {
+			continue
+		}
+		perWatch := 1 - math.Pow(1-clamp01(ri.TriggerProbPerWeek), 1.0/28.0)
+		if r.Roll(perWatch) {
+			ri.LastTriggeredDay = day
+			ri.Discovered = true
+			rep.Risks = append(rep.Risks, *ri)
+			// The consequence is best or worst case; the engine rolls 50/50 in v1.
+			text := ri.BestCase
+			if r.Roll(0.5) {
+				text = ri.WorstCase
+			}
+			r.Log = append(r.Log, LogEntry{Day: day, Kind: "event", Watch: w, Text: text, Source: "risk:" + ri.ID})
+			r.Todos = append(r.Todos, Todo{
+				ID: fmt.Sprintf("todo-%d-risk-%s", day, ri.ID), Day: day,
+				Text: text, Source: "risk:" + ri.ID,
+			})
+		}
+	}
+
+	// Things the player ignored resurface, each with a small per-watch chance
+	// (0.08/day -> 1-0.92^(1/4) per watch).
+	for i := range r.Missed {
+		m := &r.Missed[i]
+		if m.Resurfaced {
+			continue
+		}
+		if day-m.Day < 3 {
+			continue
+		}
+		if r.Roll(1 - math.Pow(0.92, 0.25)) {
+			m.Resurfaced = true
+			rep.Missed = append(rep.Missed, *m)
+			r.Log = append(r.Log, LogEntry{Day: day, Kind: "event", Watch: w,
+				Text: "Something you let slide comes back: " + m.What, Source: "missed"})
+		}
+	}
 }
 
 // riskApplies evaluates a risk item's AppliesWhen gate against world state.

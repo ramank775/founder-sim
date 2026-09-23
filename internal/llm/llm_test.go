@@ -4,10 +4,31 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ramank775/founder-sim/engine"
 	"github.com/ramank775/founder-sim/kb"
 )
+
+// TestFakeDelaySleepsAndRespectsCancellation: FOUNDER_SIM_FAKE_LLM_DELAY
+// (docs/GAME_SCREEN.md build step "backend") makes the fuse-is-the-wait
+// pacing visible in dev; a cancelled context must still return promptly.
+func TestFakeDelaySleepsAndRespectsCancellation(t *testing.T) {
+	f := &Fake{Delay: 30 * time.Millisecond}
+	start := time.Now()
+	if _, err := f.Complete(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if time.Since(start) < 30*time.Millisecond {
+		t.Fatal("Fake.Delay did not sleep before answering")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.Complete(ctx, Request{Messages: []Message{{Role: "user", Content: "hi"}}}); err == nil {
+		t.Fatal("expected a cancelled context to abort the delay")
+	}
+}
 
 func TestExtractJSON(t *testing.T) {
 	cases := map[string]string{

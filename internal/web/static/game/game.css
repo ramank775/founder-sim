@@ -2,6 +2,7 @@
    plus four watch tints. Mobile-first; a two-column board from 1024px. */
 
 :root {
+  color-scheme: light dark;
   --bg: #faf8f3;
   --ink: #1e1c19;
   --muted: #7a746b;
@@ -46,6 +47,10 @@ input, select, textarea { font: inherit; color: var(--ink); background: var(--pa
 .small { font-size: 13px; }
 
 .ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: 4px; padding: 4px 10px; }
+/* Dark mode's --accent is a light tan, close to the browser default link
+   blue on a dark background either way; name it explicitly for both themes
+   (screenshot review: New run / Classic view read at ~2:1 in dark mode). */
+a { color: var(--accent); }
 
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
@@ -66,46 +71,93 @@ input, select, textarea { font: inherit; color: var(--ink); background: var(--pa
 .pulse { animation: pulseOnce .4s ease-out; }
 @keyframes pulseOnce { 0% { opacity: .3; } 100% { opacity: 1; } }
 
-/* ---------- run line ---------- */
+/* ---------- run line: a strip of board cells, not text (§2, §12 visual pass) ---------- */
 
-.run-line { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 4px; -webkit-overflow-scrolling: touch; }
-.run-day { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 2px; background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 2px 6px; color: var(--muted); }
+.run-line { display: flex; gap: 8px; overflow-x: auto; padding: 8px 0 4px; -webkit-overflow-scrolling: touch; }
+.run-day { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 3px; background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 3px 6px; color: var(--muted); }
 .run-day.today { border-color: var(--line); color: var(--ink); }
-.run-arrival { font-size: 10px; color: var(--accent); line-height: 1; }
-.run-cells { font-size: 12px; letter-spacing: 1px; }
+.run-day.viewing { border-color: var(--accent); }
+.run-arrival { font-size: 11px; color: var(--accent); line-height: 1; }
+.run-cells { display: inline-flex; gap: 2px; min-height: 11px; }
+.run-day.pending .run-cells { visibility: hidden; }
+/* Each cell is a small drawn square, not a lone glyph, so played/gone/ahead
+   read apart at 1x without zooming in (screenshot review). --line's own
+   contrast against --bg is under 1.3:1 in both themes, well short of the
+   3:1 non-text minimum, so gone/ahead read as --muted instead: a solid
+   border with a faint fill for gone, a dotted border alone for ahead
+   (finding). */
+.cell { display: inline-block; width: 11px; height: 11px; border-radius: 2px; border: 1px solid var(--muted); background: transparent; }
+.cell-played { background: var(--accent); border-color: var(--accent); }
+.cell-gone { background: color-mix(in srgb, var(--muted) 18%, transparent); }
+.cell-ahead { border-style: dotted; }
 
-/* ---------- board ---------- */
+/* ---------- board: four watches as distinct cells (§2, §12 visual pass) ---------- */
 
-.board { list-style: none; margin: 10px 0; padding: 0; }
+.past-bar { display: flex; align-items: baseline; gap: 10px; margin: 10px 0 4px; }
+.board { list-style: none; margin: 10px 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .board.paused { filter: grayscale(1); }
-.watch { padding: 10px 0; border-bottom: 1px solid var(--line); transition: background-color 2s; }
+.board.past { opacity: .82; }
+.watch {
+  padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px;
+  transition: background-color 2s, opacity .6s; box-shadow: 0 1px 0 rgba(0,0,0,.03);
+}
 .watch:nth-child(1) { background: var(--tint-morning); }
 .watch:nth-child(2) { background: var(--tint-afternoon); }
 .watch:nth-child(3) { background: var(--tint-evening); }
-.watch:nth-child(4) { background: var(--tint-night); border-bottom: 0; }
-.watch h3 { margin: 0 0 6px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; font-weight: normal; color: var(--muted); display: flex; align-items: center; gap: 8px; }
-.watch.ahead { opacity: .45; }
+.watch:nth-child(4) { background: var(--tint-night); }
+.watch h3 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; font-weight: normal; color: var(--muted); display: flex; align-items: center; gap: 10px; }
+.watch.ahead { opacity: .5; border-style: dashed; }
 .watch.gone { opacity: .55; transition: opacity .6s; }
 .watch.gone h3, .watch.ahead h3 { margin-bottom: 0; }
 
-.fuse { position: relative; flex: 1; height: 4px; background: var(--line); border-radius: 2px; display: inline-flex; align-items: center; max-width: 140px; }
-.fuse-fill { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
-.fuse-time { position: absolute; right: -46px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+/* The fuse is the wait (§3.4): a wide, visible track with a marker at the
+   burn line, not a hairline. */
+.fuse { position: relative; flex: 1; min-width: 40px; height: 10px; background: var(--line); border: 1px solid var(--line); border-radius: 5px; display: inline-flex; align-items: center; max-width: 160px; }
+.fuse-fill { display: block; height: 100%; background: var(--accent); border-radius: 4px 0 0 4px; position: relative; }
+.fuse-fill::after {
+  content: ""; position: absolute; right: -4px; top: 50%; transform: translateY(-50%);
+  border-left: 6px solid var(--accent); border-top: 5px solid transparent; border-bottom: 5px solid transparent;
+}
+/* An in-flow sibling of .fuse in the h3 (game.js), not absolutely
+   positioned off its right edge: at 360px "dawn in 12:34" no longer bleeds
+   past the watch cell into a sideways-scrolling page — the fuse (flex: 1)
+   shrinks to make room instead (finding, measured in headless Chromium). */
+.fuse-time { flex: none; font-size: 11px; color: var(--muted); white-space: nowrap; }
 
-.bar { height: 4px; background: var(--line); border-radius: 2px; }
+.bar { height: 6px; background: var(--line); border-radius: 3px; }
 
-.arrival { margin: 4px 0; font-size: 14px; }
+/* Arrivals drop into their watch 400ms apart, dawn or mid-day (§3.1, §6). */
+.arrival {
+  margin: 4px 0; font-size: 14px; opacity: 0; transform: translateY(-6px);
+  animation: arrivalDrop .3s ease-out forwards; animation-delay: calc(var(--i, 0) * 400ms);
+}
+@keyframes arrivalDrop { to { opacity: 1; transform: translateY(0); } }
 
 /* ---------- cards ---------- */
 
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; margin-top: 4px; }
-.card.face-down { border-style: dashed; }
+/* A card lying face down reads as a card back, not a dashed placeholder box
+   (screenshot review): a diagonal weave over the panel colour. */
+.card.face-down {
+  border-color: var(--accent);
+  background: repeating-linear-gradient(135deg, var(--panel), var(--panel) 7px, var(--bg) 7px, var(--bg) 14px);
+}
 .card.collapsed .prose, .card.collapsed .action { display: none; }
-.card h4.stamp { margin: 0 0 4px; font-weight: bold; font-size: 15px; transform: rotate(var(--rot, 0deg)); transform-origin: left center; }
+/* A landed headline reads as a stamp: a bordered block of ink, not just bold
+   text (screenshot review). The stamp itself is a <button> (board.js), so a
+   collapsed history card's headline is keyboard- and screen-reader-reachable
+   (finding); h4 is just its margin, the button carries the ink block. */
+.card h4.stamp { margin: 0 0 6px; }
+.card h4.stamp .stamp-btn {
+  all: unset; cursor: pointer; display: inline-block; font-weight: bold; font-size: 14px;
+  padding: 3px 10px; border: 2px solid var(--accent); border-radius: 3px; color: var(--accent);
+  transform: rotate(var(--rot, 0deg)); transform-origin: left center;
+}
+.card h4.stamp .stamp-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* .landing marks only the card that is actively revealing (or just finished)
    in this browser session, so a settled history card never replays this on
    mount (a reload, or the reveal→settled transition, used to re-trigger it). */
-.card.landing h4.stamp { animation: stampIn .15s ease-out; }
+.card.landing h4.stamp .stamp-btn { animation: stampIn .15s ease-out; }
 @keyframes stampIn { from { transform: scale(1.2) rotate(var(--rot, 0deg)); } to { transform: scale(1) rotate(var(--rot, 0deg)); } }
 .card .action { margin: 0 0 6px; font-style: italic; color: var(--muted); }
 .card .prose { margin: 0; }
@@ -125,10 +177,16 @@ input, select, textarea { font: inherit; color: var(--ink); background: var(--pa
 .slot-input { width: 100%; min-height: 64px; padding: 8px 10px; resize: vertical; }
 .slot-row { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
 .slot-row select { flex: 1 1 auto; min-width: 0; padding: 6px 8px; }
-.go { background: var(--accent); color: #fff; border: 0; border-radius: 4px; padding: 8px 16px; }
+/* --bg reads as white-on-dark-maroon in light mode (about the same contrast
+   #fff gave) and as near-black-on-tan in dark mode, where #fff on the
+   lighter dark-mode accent was only about 2.65:1 (finding). */
+.go { background: var(--accent); color: var(--bg); border: 0; border-radius: 4px; padding: 8px 16px; }
 
 /* ---------- pile ---------- */
 
+/* Mobile: just a pass-through so game.js's grouping wrapper (§12 desktop
+   parity) changes nothing about the mobile stacking order. */
+.side { display: contents; }
 .pile { margin: 16px 0; }
 .pile h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: normal; }
 .pile ul { list-style: none; margin: 0; padding: 0; }
@@ -136,6 +194,13 @@ input, select, textarea { font: inherit; color: var(--ink); background: var(--pa
 .paper.aged { background: color-mix(in srgb, var(--panel) 80%, #d8c98a 20%); }
 .paper p { margin: 0 0 4px; }
 .paper button { margin-right: 6px; margin-top: 4px; }
+
+/* ---------- side blocks: People / tool panels inline on desktop (§5, the
+   milestone-A screenshots' desktop parity note: "nothing behind sheets") ---------- */
+
+.side-block { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--panel); }
+.side-block h3 { margin-top: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: normal; }
+.side-blocks { display: flex; flex-direction: column; gap: 12px; }
 
 /* ---------- sheet bar ---------- */
 
@@ -151,27 +216,65 @@ dialog h3 { margin-top: 0; }
 .people li { margin-bottom: 10px; }
 .net-error { color: var(--accent); font-size: 13px; text-align: center; }
 .error-line { color: var(--muted); font-size: 13px; text-align: center; padding: 4px 0; }
+.away-day + .away-day { margin-top: 10px; }
+.away-day ul { margin: 2px 0 0; padding-left: 18px; }
+
+/* ---------- end screen (§5): the whole run line zoomed to fit ---------- */
 
 .end-screen { padding: 40px 0; text-align: center; }
+.zoomed-line { margin: 0 auto 20px; max-width: 480px; }
+/* A flex row that only ever shrinks (the old rule) collapses each cell to a
+   fraction of a pixel for a run of realistic length (a 41-day run measured
+   at 0.17px wide at 360px) — a wrapping grid keeps every day at a legible
+   minimum width instead (finding). */
+.zoomed-cells { display: grid; grid-template-columns: repeat(auto-fill, minmax(16px, 1fr)); gap: 2px; overflow: visible; padding: 4px 0; }
+.zoomed-day { min-width: 0; background: transparent; border: 0; padding: 3px 1px; border-radius: 2px; }
+.zoomed-day:hover, .zoomed-day:focus-visible { outline: 1px solid var(--accent); }
+.zoomed-day .run-cells { display: flex; gap: 1px; justify-content: center; }
+/* A 1px border reads as clutter at 3px wide, but border-width:0 alone left
+   "gone" and "ahead" invisible against the page background (only "played"
+   ever showed, and even that only once .cell.cell-played below restates the
+   background: .zoomed-day .cell's own two-class specificity otherwise beat
+   the base single-class .cell-played rule and flattened every state to the
+   same muted fill (finding, from an actual end screen in the browser)). A
+   faint fill keeps the three states apart without a border. */
+.zoomed-day .cell { width: 3px; height: 12px; border-radius: 1px; border-width: 0; background: var(--line); opacity: .4; }
+.zoomed-day .cell.cell-played { background: var(--accent); opacity: 1; }
+.zoomed-day .cell.cell-ahead { opacity: .18; }
+.zoomed-headline { min-height: 1.2em; margin: 4px 0 0; }
 
-/* ---------- desktop: two columns ---------- */
+/* ---------- desktop: two columns, nothing behind sheets (§2, §12) ---------- */
 
 @media (min-width: 1024px) {
-  /* The grid children are .hud/.board/.pile/.sheet-bar, which App renders
+  /* The grid children are .hud/.board-wrap/.side (plus, on desktop,
+     .side-block/.side-blocks for People and each tool), which App renders
      inside <div class="app">, not directly inside #app (the <main> root) —
      so the grid itself belongs on .app, or it never splits into columns
      (finding). #app just sizes the container. */
   #app { max-width: 980px; padding: 16px; }
-  .app { display: grid; grid-template-columns: minmax(0,640px) 1fr; gap: 24px; align-items: start; }
+  .app { display: grid; grid-template-columns: minmax(0,640px) 1fr; gap: 20px; align-items: start; }
   .hud, .net-error, .error-line { grid-column: 1 / -1; }
-  .board { grid-column: 1; }
-  .pile, .sheet-bar { grid-column: 2; }
-  .sheet-bar { position: static; flex-direction: column; align-items: flex-start; border-top: 0; }
+  .board-wrap { grid-column: 1; }
+  /* .side wraps Pile, PeopleSheet, ToolBlocks and SheetBar as one grid
+     child, laid out as a column: separate auto-placed grid items instead
+     (the old rule) each land in the grid's own next free row, which is
+     row 2 alongside the board — so People and every tool block started only
+     where the board ended, not under Came up (finding, from an actual
+     screenshot: People at y≈590 while the pile ended at y≈325). */
+  .side { grid-column: 2; display: flex; flex-direction: column; gap: 12px; }
+  /* People and each tool render as always-visible blocks here (PeopleSheet,
+     ToolBlocks), not behind the mobile sheet bar's buttons — the run screen
+     shows them, it doesn't ask the player to open them. */
+  .sheet-bar { position: static; flex-direction: column; align-items: flex-start; border-top: 0; margin-top: 0; }
 }
 
 /* ---------- motion & reduced motion (§6) ---------- */
 
 @media (prefers-reduced-motion: reduce) {
-  .watch, .card h4.stamp, .chip, .pulse { animation: none !important; transition: none !important; }
-  .chip { opacity: 1; }
+  .watch, .card h4.stamp .stamp-btn, .chip, .pulse, .arrival { animation: none !important; transition: none !important; }
+  .chip, .arrival { opacity: 1; transform: none; }
+  /* The lapse itself never plays under reduced motion (game.js skips
+     straight to the away sheet), but nothing here should animate even if a
+     .pending cell is ever visible for a tick. */
+  .run-cells, .cell { transition: none !important; }
 }

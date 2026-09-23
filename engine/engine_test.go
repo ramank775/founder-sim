@@ -67,14 +67,17 @@ func TestCatchUpResolvesDaysAndBills(t *testing.T) {
 	r := newTestRun()
 	r.TimeScaleMs = 1000
 	reps := r.CatchUp(r.StartedAt + 30*1000)
-	if len(reps) != 30 || r.CurrentDay != 30 {
-		t.Fatalf("expected 30 days, got %d (day %d)", len(reps), r.CurrentDay)
+	// Day 0's own watches are now walked too (the world moves within the
+	// day, docs/GAME_SCREEN.md §8), so a 30-day jump touches days 0..30.
+	if len(reps) != 31 || r.CurrentDay != 30 {
+		t.Fatalf("expected 31 day reports (0..30), got %d (day %d)", len(reps), r.CurrentDay)
 	}
 	if r.World.Money != 500_000-50_000 {
 		t.Fatalf("obligations not deducted: %d", r.World.Money)
 	}
-	if reps[29].Bills != 50_000 {
-		t.Fatalf("day 30 bills = %d", reps[29].Bills)
+	last := reps[len(reps)-1]
+	if last.Day != 30 || last.Bills != 50_000 {
+		t.Fatalf("day 30 report = %+v", last)
 	}
 	if r.SlotsLeft != SlotsPerDay {
 		t.Fatal("slots not reset")
@@ -126,6 +129,136 @@ func TestPendingEventsRollAndSurface(t *testing.T) {
 	}
 	if len(r.View().Todos) != 1 {
 		t.Fatalf("expected the event to become a todo, got %d", len(r.View().Todos))
+	}
+}
+
+// ---------- the world moves within the day (docs/GAME_SCREEN.md §8) ----------
+
+func TestPendingEventFiresAtItsWatchNotBefore(t *testing.T) {
+	r := newTestRun()
+	r.TimeScaleMs = 1000 // 1 day = 1000ms, 1 watch = 250ms
+	r.Apply(Proposal{Pending: []PendingProposal{
+		{InDays: 5, Description: "the agency calls back", Probability: 1},
+	}}, Source{Kind: "llm"})
+	r.Pending[0].DueWatch = 2 // pin the RNG draw so the test is deterministic
+
+	r.CatchUp(r.StartedAt + 5*1000 + 250) // day 5, watch 1
+	if r.CurrentDay != 5 || r.CurrentWatch != 1 {
+		t.Fatalf("test setup: expected day 5 watch 1, got day %d watch %d", r.CurrentDay, r.CurrentWatch)
+	}
+	if r.Pending[0].Fired {
+		t.Fatal("event due at watch 2 fired early, at watch 1")
+	}
+
+	reps := r.CatchUp(r.StartedAt + 5*1000 + 500) // day 5, watch 2
+	if r.CurrentWatch != 2 {
+		t.Fatalf("test setup: expected watch 2, got %d", r.CurrentWatch)
+	}
+	var fired bool
+	for _, rep := range reps {
+		for _, ev := range rep.Fired {
+			if ev.Description == "the agency calls back" {
+				fired = true
+			}
+		}
+	}
+	if !fired {
+		t.Fatal("event due at watch 2 did not fire on entering it")
+	}
+}
+
+// TestDayReportDawnedOnlyOnDayCross: a CatchUp call that only walks a watch
+// within the day already current must not report Dawned, or game.catchUp
+// would fan out day_advanced several times a day for the same day (finding).
+func TestDayReportDawnedOnlyOnDayCross(t *testing.T) {
+	r := newTestRun()
+	r.TimeScaleMs = 1000 // 1 watch = 250ms
+
+	// The very first CatchUp of a new run only enters watch 0 of day 0 (from
+	// CurrentWatch -1): a watch advanced, but no day did.
+	reps := r.CatchUp(r.StartedAt)
+	for _, rep := range reps {
+		if rep.Dawned {
+			t.Fatalf("day 0's own first watch reported Dawned: %+v", rep)
+		}
+	}
+
+	// Walking watch by watch within day 0 must never set Dawned.
+	for w := 1; w <= 3; w++ {
+		reps := r.CatchUp(r.StartedAt + int64(w)*250)
+		for _, rep := range reps {
+			if rep.Dawned {
+				t.Fatalf("watch %d of day 0 reported Dawned: %+v", w, rep)
+			}
+		}
+	}
+
+	// Crossing into day 1 must set Dawned on day 1's report.
+	reps = r.CatchUp(r.StartedAt + 1000)
+	if len(reps) != 1 || reps[0].Day != 1 || !reps[0].Dawned {
+		t.Fatalf("expected one Dawned report for day 1, got %+v", reps)
+	}
+}
+
+// TestCatchUpCapAnchorsAtClockNow: the 60-day cap must anchor at clockNow,
+// not raw nowMs, so hitting the cap while paused (e.g. a move that was in
+// flight when the player paused, landing after the pause) does not leave the
+// clock anchored after the pause point (§8, finding).
+func TestCatchUpCapAnchorsAtClockNow(t *testing.T) {
+	r := newTestRun()
+	r.TimeScaleMs = 1000
+	// Pause 100 days ahead of CurrentDay (0), simulating a run whose clock
+	// froze there while a move stayed in flight.
+	r.PausedAtMs = r.StartedAt + 100*1000
+	// resolveAct's later CatchUp call happens after the model answers, i.e.
+	// at a wall-clock time strictly after the pause point.
+	landedAt := r.PausedAtMs + 5_000
+
+	reps := r.CatchUp(landedAt)
+	if r.CurrentDay != MaxCatchUpDays || r.CurrentWatch != 0 {
+		t.Fatalf("expected the cap at (day %d, watch 0), got (day %d, watch %d)", MaxCatchUpDays, r.CurrentDay, r.CurrentWatch)
+	}
+	if len(reps) == 0 || reps[len(reps)-1].Day != MaxCatchUpDays {
+		t.Fatalf("expected the last report to be for the cap day, got %+v", reps)
+	}
+	last := r.Log[len(r.Log)-1]
+	if last.Text != "More days went by than anyone counted." {
+		t.Fatalf("cap beat missing or on the wrong day: %+v", last)
+	}
+
+	// Resume: the day and in-day fraction must be exactly what they were the
+	// instant the cap was hit (still paused, at landedAt).
+	dayBefore, watchBefore := r.DayAt(landedAt), r.WatchAt(landedAt)
+	if err := r.Resume(landedAt + 10_000); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.DayAt(landedAt + 10_000); got != dayBefore {
+		t.Fatalf("resume changed the day: before=%d after=%d", dayBefore, got)
+	}
+	if got := r.WatchAt(landedAt + 10_000); got != watchBefore {
+		t.Fatalf("resume changed the watch: before=%d after=%d", watchBefore, got)
+	}
+}
+
+func TestResolveWatchStampsTheWatchOnLogEntries(t *testing.T) {
+	r := newTestRun()
+	r.TimeScaleMs = 1000
+	r.Apply(Proposal{Pending: []PendingProposal{
+		{InDays: 1, Description: "an event", Probability: 1},
+	}}, Source{Kind: "llm"})
+	r.Pending[0].DueWatch = 3
+	r.CatchUp(r.StartedAt + 2*1000)
+	found := false
+	for _, e := range r.Log {
+		if e.Text == "an event" {
+			found = true
+			if e.Watch != 3 {
+				t.Fatalf("expected the arrival stamped with watch 3, got %d", e.Watch)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("event never landed in the log")
 	}
 }
 
@@ -232,6 +365,19 @@ func TestOnlyFounderEndsRun(t *testing.T) {
 	}
 }
 
+// TestLLMCannotExitTheRun: nothing stops a narrator reply from carrying an
+// exit delta unless applyDelta itself checks the source (finding).
+func TestLLMCannotExitTheRun(t *testing.T) {
+	r := newTestRun()
+	res := r.Apply(Proposal{Narration: "x", Deltas: []Delta{{Op: "exit", Text: "shutdown"}}}, Source{Kind: "llm"})
+	if r.Status == "exited" {
+		t.Fatal("an LLM-sourced exit delta ended the run; only the founder may")
+	}
+	if len(res.Rejected) == 0 {
+		t.Fatal("expected the exit delta to be rejected")
+	}
+}
+
 // ---------- pause and resume ----------
 
 func TestPauseFreezesTheClock(t *testing.T) {
@@ -249,8 +395,15 @@ func TestPauseFreezesTheClock(t *testing.T) {
 	if r.DayAt(later) != day || r.WatchAt(later) != watch {
 		t.Fatalf("clock moved while paused: day %d (was %d), watch %d (was %d)", r.DayAt(later), day, r.WatchAt(later), watch)
 	}
+	// The watches up to the pause point (0, 1, 2 of day 0) resolve once, since
+	// they are at or before the pause, not past it; a second call at an even
+	// later wall-clock time must not push the world any further while paused.
+	r.CatchUp(later)
+	if r.CurrentDay != day || r.CurrentWatch != watch {
+		t.Fatalf("CatchUp moved past the pause point: day %d watch %d (want day %d watch %d)", r.CurrentDay, r.CurrentWatch, day, watch)
+	}
 	if reps := r.CatchUp(later); len(reps) != 0 {
-		t.Fatalf("CatchUp resolved %d days past the pause point", len(reps))
+		t.Fatalf("a second CatchUp resolved %d more reports past the pause point", len(reps))
 	}
 	if err := r.Resume(later); err != nil {
 		t.Fatal(err)
