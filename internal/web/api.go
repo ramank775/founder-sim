@@ -36,6 +36,9 @@ func (s *Server) apiRoutes() {
 	m.HandleFunc("POST /api/run/{id}/sleep", s.withRunAPI(s.apiSleep))
 	m.HandleFunc("POST /api/run/{id}/wake", s.withRunAPI(s.apiWake))
 	m.HandleFunc("POST /api/run/{id}/balance", s.withRunAPI(s.apiBalance))
+	m.HandleFunc("POST /api/run/{id}/open", s.withRunAPI(s.apiOpen))
+	m.HandleFunc("POST /api/run/{id}/answer", s.withRunAPI(s.apiAnswer))
+	m.HandleFunc("POST /api/run/{id}/board", s.withRunAPI(s.apiBoard))
 	m.HandleFunc("POST /api/run/{id}/pin", s.withRunAPI(s.apiPin))
 	m.HandleFunc("POST /api/run/{id}/todo", s.withRunAPI(s.apiTodo))
 	m.HandleFunc("POST /api/run/{id}/tool", s.withRunAPI(s.apiTool))
@@ -115,7 +118,7 @@ func (s *Server) writeAPIError(w http.ResponseWriter, err error) {
 		errors.Is(err, game.ErrAsleep),
 		errors.Is(err, game.ErrPaperAttached):
 		status = http.StatusConflict
-	case errors.Is(err, game.ErrNoSuchPaper), errors.Is(err, store.ErrNotFound):
+	case errors.Is(err, game.ErrNoSuchPaper), errors.Is(err, store.ErrNotFound), errors.Is(err, game.ErrNoSuchBoardItem):
 		status = http.StatusNotFound
 	case errors.Is(err, game.ErrStore):
 		status = http.StatusInternalServerError
@@ -174,11 +177,95 @@ type apiPerson struct {
 	Note     string `json:"note"`
 }
 
-type apiPaper struct {
+// apiApp is one entry in the apps launcher (§7.3, §13): a channel and its
+// unread count, computed from the inbox — never from anything Content-only
+// or hidden.
+type apiApp struct {
+	Channel string `json:"channel"`
+	Label   string `json:"label"`
+	Unread  int    `json:"unread"`
+}
+
+// apiAhead is one thing the founder knows is coming (§7.2's Ahead widget,
+// §13): a deadline they've read. Meetings and job dates are milestones
+// 2's-later additions (Meet isn't modelled yet; see the milestone 2 report).
+type apiAhead struct {
+	AtMin int64  `json:"at_min"`
+	What  string `json:"what"`
+	Kind  string `json:"kind"`
+}
+
+// apiBoardItem mirrors store.BoardItem; a thin passthrough, since the
+// whiteboard is already player-facing state with nothing to redact.
+type apiBoardItem struct {
 	ID   string `json:"id"`
-	Day  int    `json:"day"`
 	Text string `json:"text"`
-	From string `json:"from,omitempty"`
+	Done bool   `json:"done"`
+	Src  string `json:"src,omitempty"`
+}
+
+// channelLabels names the apps the classic and new screens both show
+// (§7.3's table). A channel missing here (a plugin's own, say) falls back to
+// its id.
+var channelLabels = map[string]string{
+	"whatsapp": "WhatsApp", "email": "Mail", "linkedin": "LinkedIn", "instagram": "Instagram", "x": "X",
+	"sms": "Messages", "call": "Phone", "walkin": "Phone", "reminder": "Calendar", "paper": "Documents",
+}
+
+func channelLabel(ch string) string {
+	if l, ok := channelLabels[ch]; ok {
+		return l
+	}
+	return ch
+}
+
+// apiAppsOf is the apps drawer's badges (§7.3): one row per channel that has
+// ever had something arrive, with its unread count.
+func apiAppsOf(inbox []engine.MessageView) []apiApp {
+	order := []string{}
+	unread := map[string]int{}
+	for _, m := range inbox {
+		if _, ok := unread[m.Channel]; !ok {
+			order = append(order, m.Channel)
+		}
+		if m.State == engine.MsgUnread {
+			unread[m.Channel]++
+		}
+	}
+	out := make([]apiApp, 0, len(order))
+	for _, ch := range order {
+		out = append(out, apiApp{Channel: ch, Label: channelLabel(ch), Unread: unread[ch]})
+	}
+	return out
+}
+
+// apiAheadOf is the next five stated deadlines the founder has read and not
+// yet closed (§7.2), earliest first.
+func apiAheadOf(inbox []engine.MessageView) []apiAhead {
+	out := []apiAhead{}
+	for _, m := range inbox {
+		if m.Ask == nil || m.Ask.DueAt <= 0 || m.State != engine.MsgRead {
+			continue
+		}
+		what := m.Subject
+		if what == "" {
+			what = m.Ask.Question
+		}
+		out = append(out, apiAhead{AtMin: m.Ask.DueAt, What: what, Kind: m.Channel})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].AtMin < out[j].AtMin })
+	if len(out) > 5 {
+		out = out[:5]
+	}
+	return out
+}
+
+func apiBoardOf(items []store.BoardItem) []apiBoardItem {
+	out := make([]apiBoardItem, 0, len(items))
+	for _, it := range items {
+		out = append(out, apiBoardItem{ID: it.ID, Text: it.Text, Done: it.Done, Src: it.Src})
+	}
+	return out
 }
 
 type apiBeat struct {
@@ -216,25 +303,28 @@ type apiDev struct {
 }
 
 type apiState struct {
-	RunID   string         `json:"run_id"`
-	Status  string         `json:"status"`
-	Idea    string         `json:"idea"`
-	Day     int            `json:"day"`
-	Clock   apiClock       `json:"clock"`
-	Body    apiBody        `json:"body"`
-	Job     apiJob         `json:"job"`
-	Money   *int64         `json:"money,omitempty"`
-	Pinned  []string       `json:"pinned"`
-	Metrics map[string]int `json:"metrics"`
-	Users   int            `json:"users"`
-	Entity  engine.Entity  `json:"entity"`
-	People  []apiPerson    `json:"people"`
-	CameUp  []apiPaper     `json:"came_up"`
-	Beats   []apiBeat      `json:"beats"`
-	Next    int            `json:"next"`
-	Busy    *apiBusy       `json:"busy"`
-	Tools   []apiTool      `json:"tools"`
-	Exit    *engine.Exit   `json:"exit"`
+	RunID   string               `json:"run_id"`
+	Status  string               `json:"status"`
+	Idea    string               `json:"idea"`
+	Day     int                  `json:"day"`
+	Clock   apiClock             `json:"clock"`
+	Body    apiBody              `json:"body"`
+	Job     apiJob               `json:"job"`
+	Money   *int64               `json:"money,omitempty"`
+	Pinned  []string             `json:"pinned"`
+	Metrics map[string]int       `json:"metrics"`
+	Users   int                  `json:"users"`
+	Entity  engine.Entity        `json:"entity"`
+	People  []apiPerson          `json:"people"`
+	Apps    []apiApp             `json:"apps"`
+	Inbox   []engine.MessageView `json:"inbox"`
+	Ahead   []apiAhead           `json:"ahead"`
+	Board   []apiBoardItem       `json:"board"`
+	Beats   []apiBeat            `json:"beats"`
+	Next    int                  `json:"next"`
+	Busy    *apiBusy             `json:"busy"`
+	Tools   []apiTool            `json:"tools"`
+	Exit    *engine.Exit         `json:"exit"`
 	// A pointer, not a plain slice: encoding/json's omitempty drops a
 	// zero-length slice whether or not it is nil, which would make an exited
 	// run with no discovered risks look pre-exit again (the key must be
@@ -378,11 +468,6 @@ func (s *Server) apiStateBody(rec *store.RunRecord, now int64, acting *game.Acti
 		people = append(people, apiPerson{Name: npc.Name, Relation: npc.Relation, Note: npc.PlayerDescription})
 	}
 
-	cameUp := make([]apiPaper, 0, len(view.Todos))
-	for _, t := range view.Todos {
-		cameUp = append(cameUp, apiPaper{ID: t.ID, Day: t.Day, Text: t.Text, From: fromPluginSource(t.Source)})
-	}
-
 	beats := make([]apiBeat, 0, len(view.Log))
 	for i, e := range view.Log {
 		if i < since {
@@ -409,12 +494,18 @@ func (s *Server) apiStateBody(rec *store.RunRecord, now int64, acting *game.Acti
 		knownRisks = &kr
 	}
 
+	inbox := view.Inbox
+	if inbox == nil {
+		inbox = []engine.MessageView{}
+	}
 	return apiState{
 		RunID: view.RunID, Status: view.Status, Idea: view.Idea, Day: view.Day,
 		Clock: apiClock{NowMs: now, NextDayAtMs: run.NextDayAtMs(now), TimeScaleMs: run.TimeScaleMs, Paused: run.PausedAtMs != 0,
 			Minute: run.CurrentMin, Date: run.CurrentDate()},
 		Body: apiBodyOf(run), Job: apiJobOf(run), Money: view.Money, Pinned: pinned, Metrics: view.PinnedMetrics,
-		Users: view.Users, Entity: view.Entity, People: people, CameUp: cameUp, Beats: beats, Next: len(view.Log),
+		Users: view.Users, Entity: view.Entity, People: people,
+		Apps: apiAppsOf(inbox), Inbox: inbox, Ahead: apiAheadOf(inbox), Board: apiBoardOf(rec.Board),
+		Beats: beats, Next: len(view.Log),
 		Busy: apiBusyOf(run, acting), Tools: s.apiToolSpecs(run), Exit: view.Exit, KnownRisks: knownRisks, Dev: devOut,
 	}
 }
@@ -544,6 +635,127 @@ func (s *Server) apiBalance(w http.ResponseWriter, r *http.Request, p *store.Pla
 		return
 	}
 	s.writeState(w, http.StatusOK, rec, 0)
+}
+
+type openBody struct {
+	Channel string `json:"channel"`
+}
+
+// apiOpen is checking an app (§7.3, §13). "bank" keeps Look's own free-while-
+// pinned behaviour rather than duplicating it under a new name.
+func (s *Server) apiOpen(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
+	var in openBody
+	if !decodeBody(w, r, &in) {
+		return
+	}
+	if strings.TrimSpace(in.Channel) == "" {
+		writeJSONErr(w, http.StatusBadRequest, "empty channel")
+		return
+	}
+	var rec *store.RunRecord
+	var err error
+	if in.Channel == "bank" {
+		rec, err = s.Game.Look(r.Context(), runID)
+	} else {
+		rec, err = s.Game.Open(r.Context(), runID, in.Channel)
+	}
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	s.writeState(w, http.StatusOK, rec, 0)
+}
+
+type answerBody struct {
+	ID     string `json:"id"`
+	Choice string `json:"choice"`
+}
+
+// apiAnswer is Accept or Decline on a message (§4.4, §13): no model call.
+func (s *Server) apiAnswer(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
+	var in answerBody
+	if !decodeBody(w, r, &in) {
+		return
+	}
+	if in.Choice != "accept" && in.Choice != "decline" {
+		writeJSONErr(w, http.StatusBadRequest, "choice must be accept or decline")
+		return
+	}
+	rec, err := s.Game.Answer(r.Context(), runID, in.ID, in.Choice)
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	s.writeState(w, http.StatusOK, rec, 0)
+}
+
+type boardBody struct {
+	Op   string `json:"op"`
+	ID   string `json:"id"`
+	Text string `json:"text"`
+	Src  string `json:"src"`
+	To   string `json:"to"`
+}
+
+// apiBoard is the whiteboard's own route (§7.4, §13): writes
+// store.RunRecord.Board only, never engine.Run, and calls no model. Adding a
+// line from an inbox item ("add from inbox item") is the same `add` op with
+// `src` set and, if the caller left `text` blank, a line derived from that
+// message.
+func (s *Server) apiBoard(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
+	var in boardBody
+	if !decodeBody(w, r, &in) {
+		return
+	}
+	text := in.Text
+	if in.Op == "add" && strings.TrimSpace(text) == "" && in.Src != "" {
+		if rec, err := s.Game.Store.GetRun(r.Context(), runID); err == nil {
+			text = defaultBoardLine(rec.Run, in.Src)
+		}
+	}
+	rec, err := s.Game.Board(r.Context(), runID, in.Op, in.ID, text, in.Src, in.To)
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	s.writeState(w, http.StatusOK, rec, 0)
+}
+
+// defaultBoardLine is §7.4's suggested line for "Add to whiteboard":
+// "{sender} · {subject}", plus its due if the message has been read.
+func defaultBoardLine(run *engine.Run, src string) string {
+	idx, ok := engine.MsgIndex(src)
+	if !ok || idx < 0 || idx >= len(run.Inbox) {
+		return ""
+	}
+	m := run.Inbox[idx]
+	who := m.Sender
+	if m.From != "" {
+		for _, n := range run.NPCs {
+			if n.ID == m.From {
+				who = n.Name
+				break
+			}
+		}
+	}
+	line := who
+	if m.Opened && m.Subject != "" {
+		if line != "" {
+			line += " · "
+		}
+		line += m.Subject
+	}
+	// No "Follow up" fallback (§7.4: "no placeholder text and no example
+	// line" — this is the founder's board, not the game's copy): a message
+	// with no sender and no subject yet just has nothing to suggest, and
+	// applyBoardOp's own empty-text rejection is the right outcome, not a
+	// canned line (finding, milestone 2 review).
+	if line != "" && m.Opened && m.DueAt > 0 {
+		// The weekday too, not just the time: "by 6:00 pm" alone doesn't say
+		// whether that's today, tomorrow or days out (finding, same review).
+		line += " · by " + run.Weekday(m.DueAt).String()[:3] + " " + engine.ClockString(m.DueAt)
+	}
+	return line
 }
 
 type pinBody struct {

@@ -450,3 +450,240 @@ func TestDayAdvancedFansOutOncePerDayNotPerWatch(t *testing.T) {
 		t.Fatalf("day_advanced fired again within day 1 without a day crossing: count=%d days=%v", counter.Count, counter.Days)
 	}
 }
+
+// ---------- Reply… about an unopened message (docs/GAME_SCREEN.md §4.3-§4.4) ----------
+
+// capturingClient records the last request's messages, for asserting what
+// the prompt actually told the model, and answers like llm.Fake.
+type capturingClient struct {
+	mu   sync.Mutex
+	last []llm.Message
+	fake llm.Fake
+}
+
+func (c *capturingClient) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
+	c.mu.Lock()
+	c.last = req.Messages
+	c.mu.Unlock()
+	return c.fake.Complete(ctx, req)
+}
+
+func (c *capturingClient) userPrompt() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range c.last {
+		if m.Role == "user" {
+			return m.Content
+		}
+	}
+	return ""
+}
+
+// TestReplyOnAnUnopenedMessagePaysTheOpenCostAndSchedulesReminders is the fix
+// for a finding: Reply… (About) was allowed on a still-unread message, which
+// skipped the channel's own open cost, its stress and scheduleReminders —
+// none of which Open() alone (never called) would have run.
+func TestReplyOnAnUnopenedMessagePaysTheOpenCostAndSchedulesReminders(t *testing.T) {
+	s, rec, _ := newTestService(t)
+	ctx := context.Background()
+	p := &store.Player{ID: "p1"}
+	before := rec.Run.CurrentMin
+	due := before + 2000
+	rec.Run.Inbox = append(rec.Run.Inbox, engine.Message{Channel: "whatsapp", Subject: "Invoice due", DueAt: due,
+		State: engine.MsgUnread, Stress: 3})
+	if err := s.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Act(ctx, p, llm.Config{}, rec.Run.ID, "I'll get to it", "t0", 15); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, s, rec.Run.ID)
+
+	fresh, err := s.Store.GetRun(ctx, rec.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := fresh.Run.Inbox[0]
+	if !m.Opened {
+		t.Fatalf("replying should open the message, got %+v", m)
+	}
+	if fresh.Run.Body.StressToday < 3 {
+		t.Fatalf("opening should have added the message's stress, got %v", fresh.Run.Body.StressToday)
+	}
+	remindersFound := 0
+	for _, pe := range fresh.Run.Pending {
+		if pe.Msg != nil && pe.Msg.Channel == "reminder" {
+			remindersFound++
+		}
+	}
+	if remindersFound != 2 {
+		t.Fatalf("expected the usual 2 reminders (9pm before, 60 min before) scheduled, got %d", remindersFound)
+	}
+	if fresh.Run.CurrentMin <= before {
+		t.Fatal("the implicit open should have spent some time")
+	}
+}
+
+// TestReplyAboutAQuestionOnlyAskFallsBackToItsQuestion is the fix for a
+// finding: a question-only ask (no subject or text, e.g. the flatmate's
+// "₹1800 by Sat?") left TAKING UP blank, so the narrator had no idea which
+// thread the reply was even about.
+func TestReplyAboutAQuestionOnlyAskFallsBackToItsQuestion(t *testing.T) {
+	s, rec, _ := newTestService(t)
+	ctx := context.Background()
+	p := &store.Player{ID: "p1"}
+	capture := &capturingClient{}
+	s.NewClient = func(llm.Config) llm.Client { return capture }
+
+	rec.Run.Inbox = append(rec.Run.Inbox, engine.Message{Channel: "whatsapp", State: engine.MsgRead, Opened: true,
+		Ask: &engine.Ask{Question: "₹1800 by Sat?", Accept: []engine.Outcome{{Weight: 1}}, Decline: []engine.Outcome{{Weight: 1}}}})
+	if err := s.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Act(ctx, p, llm.Config{}, rec.Run.ID, "sure, I'll pay", "t0", 15); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, s, rec.Run.ID)
+
+	if !strings.Contains(capture.userPrompt(), "TAKING UP: ₹1800 by Sat?") {
+		t.Fatalf("expected TAKING UP to fall back to the ask's own question, got:\n%s", capture.userPrompt())
+	}
+}
+
+// ---------- the whiteboard (docs/GAME_SCREEN.md §14 milestone 2, §7.4) ----------
+
+// TestBoardOpsWriteOnlyRunRecordBoardAndMakeNoModelCall: add/tick/wipe never
+// call the model and leave engine.Run untouched — RunRecord.Board is the only
+// thing they write.
+func TestBoardOpsWriteOnlyRunRecordBoardAndMakeNoModelCall(t *testing.T) {
+	s, rec, _ := newTestService(t)
+	ctx := context.Background()
+	runID := rec.Run.ID
+	fake := &llm.Fake{}
+	s.NewClient = func(llm.Config) llm.Client { return fake }
+
+	before, err := s.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeRun, _ := json.Marshal(before.Run)
+
+	if _, err := s.Board(ctx, runID, "add", "", "call the CA", "", ""); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	afterAdd, err := s.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterAdd.Board) != 1 || afterAdd.Board[0].Text != "call the CA" || afterAdd.Board[0].Done {
+		t.Fatalf("add did not write the expected item: %+v", afterAdd.Board)
+	}
+	id := afterAdd.Board[0].ID
+	if _, err := s.Board(ctx, runID, "tick", id, "", "", ""); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	afterTick, _ := s.Store.GetRun(ctx, runID)
+	if !afterTick.Board[0].Done {
+		t.Fatal("tick did not mark the item done")
+	}
+	if _, err := s.Board(ctx, runID, "wipe", "", "", "", ""); err != nil {
+		t.Fatalf("wipe: %v", err)
+	}
+	afterWipe, _ := s.Store.GetRun(ctx, runID)
+	if len(afterWipe.Board) != 0 {
+		t.Fatalf("wipe left items behind: %+v", afterWipe.Board)
+	}
+
+	afterRun, _ := json.Marshal(afterWipe.Run)
+	if string(beforeRun) != string(afterRun) {
+		t.Fatalf("board ops changed engine.Run:\nbefore=%s\nafter=%s", beforeRun, afterRun)
+	}
+	if len(fake.Calls) != 0 {
+		t.Fatalf("board ops made %d model calls, want 0", len(fake.Calls))
+	}
+}
+
+// todoProposingPlugin proposes a plain-text to-do (a paper, not the
+// whiteboard) on every day_advanced hook, so TestWhiteboardStaysEmpty can
+// prove the whiteboard never picks up anything a plugin or the model
+// proposes (§7.4: "The engine, the narrator and plugins never add to it").
+type todoProposingPlugin struct{ plugin.Base }
+
+func (p *todoProposingPlugin) Manifest(context.Context) (plugin.Manifest, error) {
+	return plugin.Manifest{Name: "todoer", Version: "1", ProtocolVersion: plugin.ProtocolVersion,
+		Capabilities: []string{plugin.CapHooks}, Hooks: []string{plugin.HookDayAdvanced}}, nil
+}
+
+func (p *todoProposingPlugin) OnHook(_ context.Context, req plugin.HookRequest) (plugin.HookResponse, error) {
+	if req.Kind != plugin.HookDayAdvanced {
+		return plugin.HookResponse{}, nil
+	}
+	return plugin.HookResponse{Proposal: &engine.Proposal{Todos: []string{"a plugin's paper"}}}, nil
+}
+
+// TestWhiteboardStaysEmptyOverSeededDaysDespitePluginTodos: 60 seeded days of
+// the fake model and a plugin proposing to-dos (papers) every day must never
+// put anything on RunRecord.Board — it is written only by the board route.
+func TestWhiteboardStaysEmptyOverSeededDaysDespitePluginTodos(t *testing.T) {
+	st, err := store.OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := kb.Load("../../content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := plugin.NewRegistry()
+	if _, err := reg.Register(context.Background(), &todoProposingPlugin{}); err != nil {
+		t.Fatal(err)
+	}
+	now := int64(1_000_000)
+	s := &Service{Store: st, KB: base, Plugins: reg,
+		NewClient: func(llm.Config) llm.Client { return &llm.Fake{} },
+		Now:       func() int64 { return now },
+	}
+	p := &store.Player{ID: "p1", Email: "p1@example.com"}
+	if err := st.PutPlayer(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.Start(context.Background(), p, llm.Config{}, StartInput{
+		Idea: "GST invoices over WhatsApp", TimeScaleMs: 1000, Plugins: []string{"todoer"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for day := 1; day <= 60; day++ {
+		now = 1_000_000 + int64(day)*1000
+		if _, err := s.Refresh(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+		// A couple of real moves through the fake model too (finding: this
+		// test's own doc comment claimed "the fake model", but only ever
+		// called Refresh, which never calls it at all): the model's own
+		// `todos` (llm.Fake always proposes one) must land as papers, same
+		// as the plugin's, never on the whiteboard.
+		if day == 10 || day == 40 {
+			if _, err := s.Act(context.Background(), p, llm.Config{}, rec.Run.ID, "check on the build", "", 30); err != nil {
+				t.Fatal(err)
+			}
+			waitIdle(t, s, rec.Run.ID)
+		}
+	}
+	fresh, err := s.Store.GetRun(context.Background(), rec.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fresh.Board) != 0 {
+		t.Fatalf("whiteboard should stay empty with nobody writing to it, got %+v", fresh.Board)
+	}
+	papers := 0
+	for _, m := range fresh.Run.Inbox {
+		if m.Channel == "paper" {
+			papers++
+		}
+	}
+	if papers == 0 {
+		t.Fatal("expected the plugin's daily to-dos to still land as papers in the inbox")
+	}
+}

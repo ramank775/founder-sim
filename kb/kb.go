@@ -104,12 +104,20 @@ type Range struct {
 	Max int `json:"max"`
 }
 
-// Archetype seeds engine-generated characters.
+// Archetype seeds engine-generated characters. The fields below Sketch are
+// docs/GAME_SCREEN.md §11's addition, for the inbox: when this person is
+// reachable, what they're called, and how they escalate if ignored. All
+// optional; a narrator-flavour archetype with none of them (most of the
+// existing file) just never sends anything of its own.
 type Archetype struct {
 	ID         string `json:"id"`
 	Relation   string `json:"relation"`
 	Sketch     string `json:"sketch"`
 	Provenance string `json:"provenance"`
+	Name       string `json:"name,omitempty"`      // display name ("Amma"); "" = capitalized relation
+	Active     [2]int `json:"active,omitempty"`    // hour range, e.g. [7,22]
+	ReplyMin   [2]int `json:"reply_min,omitempty"` // minutes; the model's own reply may not land sooner than [0]
+	Ladder     string `json:"ladder,omitempty"`    // an escalation ladder id, or "" for none
 }
 
 // Scene is a scenario card from the story bible: a situation the player
@@ -126,6 +134,79 @@ type Scene struct {
 	Topics       []string `json:"kb_topics,omitempty"`
 	Segment      []string `json:"segment,omitempty"`
 	Source       string   `json:"source,omitempty"` // "raman:klixa" etc. — where the beat came from
+}
+
+// Channel is one messaging app the inbox uses (docs/GAME_SCREEN.md §4.2,
+// §11): content, so a segment's weights and a channel's allowed relations can
+// change without a rebuild.
+type Channel struct {
+	ID         string             `json:"id"`
+	Label      string             `json:"label"`
+	Weights    map[string]float64 `json:"weights,omitempty"` // segment -> weight; missing/0 = off
+	OpenMin    int64              `json:"open_min"`
+	Feed       bool               `json:"feed,omitempty"`
+	Relations  []string           `json:"relations,omitempty"` // who may act/ask here; empty = unrestricted
+	Provenance string             `json:"provenance"`
+}
+
+// MessageTemplate is one thing a person or office might send unprompted
+// (docs/GAME_SCREEN.md §4.6's day's deal). Gates are the ones §4.6 names.
+type MessageTemplate struct {
+	ID               string   `json:"id"`
+	Role             string   `json:"role,omitempty"`   // an archetype id; "" = a labelled sender
+	Sender           string   `json:"sender,omitempty"` // the label when Role == ""
+	Channel          string   `json:"channel"`
+	Weight           float64  `json:"weight"`
+	Technical        *bool    `json:"technical,omitempty"`
+	Job              string   `json:"job,omitempty"` // employed|on_notice|resigned; "" = any
+	HasUsers         *bool    `json:"has_users,omitempty"`
+	MinDay           int      `json:"min_day,omitempty"`
+	DispositionBelow *float64 `json:"disposition_below,omitempty"`
+
+	Subject  string           `json:"subject,omitempty"`
+	Text     string           `json:"text,omitempty"`
+	Question string           `json:"question,omitempty"`
+	Accept   []engine.Outcome `json:"accept,omitempty"`
+	Decline  []engine.Outcome `json:"decline,omitempty"`
+	WorkMin  int64            `json:"work_min,omitempty"`
+	Blocking bool             `json:"blocking,omitempty"`
+	Stress   int              `json:"stress,omitempty"`
+	Grind    bool             `json:"grind,omitempty"`
+
+	DueDays        int    `json:"due_days,omitempty"`
+	DueAtMin       int64  `json:"due_at_min,omitempty"`
+	OnExpire       string `json:"on_expire,omitempty"` // ""|"accept"|"decline"
+	IgnoreAfterMin int64  `json:"ignore_after_min,omitempty"`
+	Ladder         string `json:"ladder,omitempty"`
+	Provenance     string `json:"provenance"`
+}
+
+// Ladder is an escalation schedule (docs/GAME_SCREEN.md §4.5).
+type Ladder struct {
+	ID         string       `json:"id"`
+	Rungs      []LadderRung `json:"rungs"`
+	Provenance string       `json:"provenance"`
+}
+
+type LadderRung struct {
+	Channel  string           `json:"channel"`
+	AfterMin int64            `json:"after_min"`
+	Subject  string           `json:"subject,omitempty"`
+	Text     string           `json:"text,omitempty"`
+	Question string           `json:"question,omitempty"`
+	Accept   []engine.Outcome `json:"accept,omitempty"`
+	Decline  []engine.Outcome `json:"decline,omitempty"`
+	WorkMin  int64            `json:"work_min,omitempty"`
+	OnIgnore []engine.Delta   `json:"on_ignore,omitempty"`
+}
+
+// Line is a flavour string for a kind of moment (docs/GAME_SCREEN.md §11):
+// "feed:{app}" for a doomscroll hit, "build"/"test"/"sleep" for later.
+type Line struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Text       string `json:"text"`
+	Provenance string `json:"provenance"`
 }
 
 // Alias expands a query term to knowledge-base topics and/or a friction
@@ -147,13 +228,17 @@ type Manifest struct {
 
 // Bundle is a whole content set, as compiled by founder-sim-content.
 type Bundle struct {
-	Manifest   Manifest    `json:"manifest"`
-	Facts      []Fact      `json:"facts"`
-	Risks      []Risk      `json:"risks"`
-	Friction   []Friction  `json:"friction"`
-	Archetypes []Archetype `json:"archetypes"`
-	Scenes     []Scene     `json:"scenes"`
-	Aliases    []Alias     `json:"aliases,omitempty"`
+	Manifest   Manifest          `json:"manifest"`
+	Facts      []Fact            `json:"facts"`
+	Risks      []Risk            `json:"risks"`
+	Friction   []Friction        `json:"friction"`
+	Archetypes []Archetype       `json:"archetypes"`
+	Scenes     []Scene           `json:"scenes"`
+	Aliases    []Alias           `json:"aliases,omitempty"`
+	Channels   []Channel         `json:"channels,omitempty"`
+	Messages   []MessageTemplate `json:"messages,omitempty"`
+	Ladders    []Ladder          `json:"ladders,omitempty"`
+	Lines      []Line            `json:"lines,omitempty"`
 	// Hash is over the sorted record ids and bodies; the server logs it so
 	// you know which content a run was played against.
 	Hash string `json:"hash"`
@@ -319,8 +404,28 @@ func readJSONL(path, kind string, segs []string, b *Bundle) error {
 			if err = json.Unmarshal([]byte(raw), &r); err == nil {
 				b.Aliases = append(b.Aliases, r)
 			}
+		case "channels":
+			var r Channel
+			if err = json.Unmarshal([]byte(raw), &r); err == nil {
+				b.Channels = append(b.Channels, r)
+			}
+		case "messages":
+			var r MessageTemplate
+			if err = json.Unmarshal([]byte(raw), &r); err == nil {
+				b.Messages = append(b.Messages, r)
+			}
+		case "ladders":
+			var r Ladder
+			if err = json.Unmarshal([]byte(raw), &r); err == nil {
+				b.Ladders = append(b.Ladders, r)
+			}
+		case "lines":
+			var r Line
+			if err = json.Unmarshal([]byte(raw), &r); err == nil {
+				b.Lines = append(b.Lines, r)
+			}
 		default:
-			return fmt.Errorf("%s: unknown record kind %q (want facts, risks, friction, archetypes, scenes, aliases)", path, kind)
+			return fmt.Errorf("%s: unknown record kind %q (want facts, risks, friction, archetypes, scenes, aliases, channels, messages, ladders, lines)", path, kind)
 		}
 		if err != nil {
 			return fmt.Errorf("%s:%d: %w", path, line, err)
@@ -339,6 +444,10 @@ func hashBundle(b *Bundle) string {
 	_ = enc.Encode(b.Archetypes)
 	_ = enc.Encode(b.Scenes)
 	_ = enc.Encode(b.Aliases)
+	_ = enc.Encode(b.Channels)
+	_ = enc.Encode(b.Messages)
+	_ = enc.Encode(b.Ladders)
+	_ = enc.Encode(b.Lines)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
@@ -350,6 +459,10 @@ func Compile(b *Bundle) *Bundle {
 	sort.Slice(b.Archetypes, func(i, j int) bool { return b.Archetypes[i].ID < b.Archetypes[j].ID })
 	sort.Slice(b.Scenes, func(i, j int) bool { return b.Scenes[i].ID < b.Scenes[j].ID })
 	sort.Slice(b.Aliases, func(i, j int) bool { return b.Aliases[i].Term < b.Aliases[j].Term })
+	sort.Slice(b.Channels, func(i, j int) bool { return b.Channels[i].ID < b.Channels[j].ID })
+	sort.Slice(b.Messages, func(i, j int) bool { return b.Messages[i].ID < b.Messages[j].ID })
+	sort.Slice(b.Ladders, func(i, j int) bool { return b.Ladders[i].ID < b.Ladders[j].ID })
+	sort.Slice(b.Lines, func(i, j int) bool { return b.Lines[i].ID < b.Lines[j].ID })
 	b.Hash = hashBundle(b)
 	return b
 }
@@ -479,7 +592,106 @@ func Validate(b *Bundle) []error {
 			add("alias %q: unknown process %q", a.Term, a.Process)
 		}
 	}
+
+	// The inbox (docs/GAME_SCREEN.md §11's validate additions).
+	archetypes := map[string]Archetype{}
+	for _, a := range b.Archetypes {
+		archetypes[a.ID] = a
+	}
+	channels := map[string]Channel{}
+	for _, c := range b.Channels {
+		dup("channel", c.ID)
+		prov("channel", c.ID, c.Provenance, nil)
+		if c.Label == "" {
+			add("channel %s: needs a label", c.ID)
+		}
+		channels[c.ID] = c
+	}
+	ladderIDs := map[string]bool{}
+	askNeedsBothBranches := func(kind, id, question string, accept, decline []engine.Outcome) {
+		if question != "" && (len(accept) == 0 || len(decline) == 0) {
+			add("%s %s: a question needs both accept and decline", kind, id)
+		}
+	}
+	// householdRelations mirrors §4.4's carve-out for who may ask a yes/no
+	// question with no founder-state gate: "a household matter (family,
+	// flatmate, landlord)".
+	householdRelations := map[string]bool{"parent": true, "spouse": true, "flatmate": true, "landlord": true}
+	for _, m := range b.Messages {
+		dup("message", m.ID)
+		prov("message", m.ID, m.Provenance, nil)
+		if m.Channel == "" {
+			add("message %s: needs a channel", m.ID)
+		} else if len(channels) > 0 && channels[m.Channel].ID == "" {
+			add("message %s: unknown channel %q", m.ID, m.Channel)
+		}
+		askNeedsBothBranches("message", m.ID, m.Question, m.Accept, m.Decline)
+		if m.Role != "" {
+			a, ok := archetypes[m.Role]
+			if !ok {
+				add("message %s: unknown role %q", m.ID, m.Role)
+			} else if a.Active == [2]int{} && a.ReplyMin == [2]int{} && a.Ladder == "" && a.Name == "" {
+				// InboxContent skips exactly this archetype shape ("a
+				// narrator-flavour archetype with nothing for the inbox"),
+				// so a message naming it as Role could never resolve to a
+				// real sender — it would call every day with its own raw
+				// role id as its name and no relation (finding, milestone 2
+				// review: shipped with agency.checkin_call in this shape).
+				add("message %s: role %q archetype has no inbox fields (active/reply_min/ladder/name), so it can never appear as a sender", m.ID, m.Role)
+			}
+			if ok && m.Question != "" {
+				gated := m.Technical != nil || m.Job != "" || m.HasUsers != nil || m.MinDay > 0 || m.DispositionBelow != nil
+				if !gated && !householdRelations[a.Relation] {
+					add("message %s: an ask needs a founder-state gate or a household relation", m.ID)
+				}
+				if ch, ok := channels[m.Channel]; ok && len(ch.Relations) > 0 && !contains(ch.Relations, a.Relation) {
+					add("message %s: channel %q doesn't reach relation %q", m.ID, m.Channel, a.Relation)
+				}
+			}
+		}
+		if m.Ladder != "" {
+			// Deferred to the ladder-existence pass below, once every ladder
+			// id has been collected.
+		}
+	}
+	for _, l := range b.Ladders {
+		dup("ladder", l.ID)
+		prov("ladder", l.ID, l.Provenance, nil)
+		ladderIDs[l.ID] = true
+		if len(l.Rungs) == 0 {
+			add("ladder %s: needs at least one rung", l.ID)
+		}
+		for i, rg := range l.Rungs {
+			if rg.Channel == "" {
+				add("ladder %s: rung %d needs a channel", l.ID, i)
+			} else if len(channels) > 0 && channels[rg.Channel].ID == "" {
+				add("ladder %s: rung %d has unknown channel %q", l.ID, i, rg.Channel)
+			}
+			askNeedsBothBranches("ladder", fmt.Sprintf("%s[%d]", l.ID, i), rg.Question, rg.Accept, rg.Decline)
+		}
+	}
+	for _, m := range b.Messages {
+		if m.Ladder != "" && !ladderIDs[m.Ladder] {
+			add("message %s: unknown ladder %q", m.ID, m.Ladder)
+		}
+	}
+	for _, ln := range b.Lines {
+		dup("line", ln.ID)
+		prov("line", ln.ID, ln.Provenance, nil)
+		if ln.Kind == "" || ln.Text == "" {
+			add("line %s: needs kind and text", ln.ID)
+		}
+	}
 	return errs
+}
+
+func contains(xs []string, x string) bool {
+	for _, s := range xs {
+		if s == x {
+			return true
+		}
+	}
+	return false
 }
 
 // Merge adds another bundle's records (e.g. a plugin's content pack).
@@ -490,6 +702,10 @@ func (b *Base) Merge(o Bundle) {
 	b.B.Archetypes = append(b.B.Archetypes, o.Archetypes...)
 	b.B.Scenes = append(b.B.Scenes, o.Scenes...)
 	b.B.Aliases = append(b.B.Aliases, o.Aliases...)
+	b.B.Channels = append(b.B.Channels, o.Channels...)
+	b.B.Messages = append(b.B.Messages, o.Messages...)
+	b.B.Ladders = append(b.B.Ladders, o.Ladders...)
+	b.B.Lines = append(b.B.Lines, o.Lines...)
 	// ponytail: drop-and-rebuild rather than an incremental index update;
 	// Merge only runs at startup (plugin content packs) before any query,
 	// so the rebuild's cost is paid once, not per request.
@@ -652,6 +868,68 @@ func (b *Base) FrictionFor(process string) []Friction {
 
 // Archetypes returns all NPC archetypes.
 func (b *Base) Archetypes() []Archetype { return b.B.Archetypes }
+
+// InboxContent converts the loaded channels/messages/ladders/archetypes/lines
+// into the plain-data shape the engine's inbox mechanics run on
+// (docs/GAME_SCREEN.md §4, §11). The engine never reads content/ itself
+// (CLAUDE.md rule 8); this is the one place that bridges the two, the same
+// way RisksFor already does for the hidden checklist.
+func (b *Base) InboxContent() *engine.Content {
+	c := &engine.Content{
+		Channels:   map[string]engine.ChannelDef{},
+		Archetypes: map[string]engine.ArchetypeDef{},
+		Ladders:    map[string]engine.LadderDef{},
+		Lines:      map[string][]string{},
+	}
+	for _, ch := range b.B.Channels {
+		weights := map[engine.Segment]float64{}
+		for seg, w := range ch.Weights {
+			weights[engine.Segment(seg)] = w
+		}
+		relations := map[string]bool{}
+		for _, r := range ch.Relations {
+			relations[r] = true
+		}
+		c.Channels[ch.ID] = engine.ChannelDef{ID: ch.ID, Weights: weights, OpenMin: ch.OpenMin, Feed: ch.Feed, Relations: relations}
+	}
+	for _, a := range b.B.Archetypes {
+		if a.Active == [2]int{} && a.ReplyMin == [2]int{} && a.Ladder == "" && a.Name == "" {
+			continue // a narrator-flavour archetype with nothing for the inbox
+		}
+		active := a.Active
+		if active == [2]int{} {
+			active = [2]int{7, 22}
+		}
+		reply := a.ReplyMin
+		if reply == [2]int{} {
+			reply = [2]int{20, 240}
+		}
+		c.Archetypes[a.ID] = engine.ArchetypeDef{ID: a.ID, Relation: a.Relation, Name: a.Name,
+			ActiveFrom: int64(active[0]), ActiveTo: int64(active[1]),
+			ReplyMinLo: int64(reply[0]), ReplyMinHi: int64(reply[1]), Ladder: a.Ladder}
+	}
+	for _, m := range b.B.Messages {
+		c.Messages = append(c.Messages, engine.MessageTemplate{
+			ID: m.ID, Role: m.Role, Sender: m.Sender, Channel: m.Channel, Weight: m.Weight,
+			Technical: m.Technical, Job: m.Job, HasUsers: m.HasUsers, MinDay: m.MinDay, DispositionBelow: m.DispositionBelow,
+			Subject: m.Subject, Text: m.Text, Question: m.Question, Accept: m.Accept, Decline: m.Decline,
+			WorkMin: m.WorkMin, Blocking: m.Blocking, Stress: m.Stress, Grind: m.Grind,
+			DueDays: m.DueDays, DueAtMin: m.DueAtMin, OnExpire: m.OnExpire, IgnoreAfterMin: m.IgnoreAfterMin, Ladder: m.Ladder,
+		})
+	}
+	for _, l := range b.B.Ladders {
+		var rungs []engine.LadderRung
+		for _, rg := range l.Rungs {
+			rungs = append(rungs, engine.LadderRung{Channel: rg.Channel, AfterMin: rg.AfterMin, Subject: rg.Subject,
+				Text: rg.Text, Question: rg.Question, Accept: rg.Accept, Decline: rg.Decline, WorkMin: rg.WorkMin, OnIgnore: rg.OnIgnore})
+		}
+		c.Ladders[l.ID] = engine.LadderDef{ID: l.ID, Rungs: rungs}
+	}
+	for _, ln := range b.B.Lines {
+		c.Lines[ln.Kind] = append(c.Lines[ln.Kind], ln.Text)
+	}
+	return c
+}
 
 // ErrEmpty is returned by callers that need at least some content.
 var ErrEmpty = errors.New("knowledge base is empty")

@@ -401,8 +401,7 @@ func (r *Run) Coffee(t int64) (int64, error) {
 	b.CupsToday++
 	b.ZeroSince = 0
 	r.pushBusy(DefaultTuning.CoffeeMinutes)
-	r.CurrentMin = t + DefaultTuning.CoffeeMinutes
-	r.CurrentDay = int(r.CurrentMin / 1440)
+	r.advanceClock(t, DefaultTuning.CoffeeMinutes)
 	return r.CurrentMin, nil
 }
 

@@ -190,39 +190,48 @@ func (r *Run) CatchUp(nowMs, seenMs int64) []DayReport {
 	return reports
 }
 
-// dawn runs everything that happens once, at the start of a new day: cups
-// and stress reset, month-end obligations, and papers left over from two
-// days ago becoming missed things. (The dawn deal of arrivals, heat, vendor
-// progress and the ledger card are milestones 2, 4 and 6.)
+// advanceClock jumps the clock straight to t+minutes, the way an action's
+// own cost does (a talk, a check, a cup of coffee) rather than walking every
+// 15-minute tick the way CatchUp does. CatchUp only runs dawn on the tick
+// that lands exactly on a multiple of 1440; a jump that crosses midnight
+// without ever landing there skipped that day's dawn — its ledger card,
+// salary/obligations and day's deal — entirely (finding, milestone 2
+// review). LastDawnDay lets this catch up on it without needing to walk
+// every minute in between.
+func (r *Run) advanceClock(t, minutes int64) {
+	r.CurrentMin = t + minutes
+	r.CurrentDay = int(r.CurrentMin / 1440)
+	real := r.CurrentDay
+	for r.LastDawnDay < real {
+		// dawn reads r.CurrentDay for which day it's dealing (dealTemplate's
+		// own day-start minute); theFirst instead reads r.CurrentMin's
+		// calendar date, which already is the real, final minute throughout
+		// this loop. A single jump crossing more than one midnight (an
+		// unrealistically large ask or move) would still get every skipped
+		// day's ledger and deal, but theFirst's month-end check would run
+		// against the final day's date on every iteration rather than each
+		// skipped day's own — a ceiling worth an upgrade only once some move
+		// can actually span days, not minutes.
+		r.CurrentDay = r.LastDawnDay + 1
+		r.dawn(&DayReport{Day: r.CurrentDay})
+	}
+	r.CurrentDay = real
+}
+
+// dawn runs everything that happens once, at the start of a new day
+// (docs/GAME_SCREEN.md §3.1, §4.6): cups and stress reset, yesterday's ledger
+// card, the 1st's salary and obligations, heat and the day's deal of
+// arrivals. A paper left unread/unlet-go for two days becomes missed through
+// the same generic expiry every other message uses (its IgnoreAfterMin is
+// set to that when it's created: addPaper), not a special case here any more.
 func (r *Run) dawn(rep *DayReport) {
 	rep.Dawned = true
+	r.LastDawnDay = r.CurrentDay
 	r.Body.CupsToday = 0
 	r.Body.StressToday = 0
-
-	// Monthly obligations never pause. (Real calendar due-dates replace this
-	// in milestone 2; for now the day-count rule from before the minute
-	// clock is kept, just measured in the new day index.)
-	if r.CurrentDay > 0 && r.CurrentDay%30 == 0 {
-		for _, o := range r.Player.MonthlyObligations {
-			r.World.Money -= o.Amount
-			rep.Bills += o.Amount
-		}
-		if rep.Bills > 0 {
-			r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "system",
-				Text: fmt.Sprintf("Month-end. Obligations went out: ₹%d.", rep.Bills)})
-		}
-	}
-
-	// Whatever was left undone yesterday becomes a missed thing.
-	for i := range r.Todos {
-		t := &r.Todos[i]
-		if t.Done || t.Dismissed || t.Day >= r.CurrentDay-1 {
-			continue
-		}
-		if r.CurrentDay-t.Day == 2 { // exactly once, two days after it came up
-			r.Missed = append(r.Missed, MissedThing{Day: t.Day, What: t.Text})
-		}
-	}
+	r.ledgerCard(r.CurrentDay - 1)
+	r.theFirst(rep)
+	r.dealDay()
 }
 
 // tick runs everything the world may do at minute t: the body, the
@@ -246,18 +255,27 @@ func (r *Run) tick(t, dt int64, away bool, rep *DayReport) {
 			continue
 		}
 		ev.Fired = true // due events are consumed whether or not they fire
+		if ev.Msg != nil {
+			r.arriveMessage(t, away, *ev.Msg)
+			continue
+		}
 		if r.Roll(ev.Probability) {
 			rep.Fired = append(rep.Fired, *ev)
 			r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "event", AtMin: t, Text: ev.Description, Source: ev.Source})
-			r.Todos = append(r.Todos, Todo{
-				ID: fmt.Sprintf("todo-%d-%s", r.CurrentDay, ev.ID), Day: r.CurrentDay,
-				Text: ev.Description, Source: ev.Source,
-			})
+			r.addPaper(ev.Description, ev.Source)
 		}
 	}
 
+	r.expireDue(t)
+
 	if t%60 != 0 {
 		return
+	}
+
+	if r.Content != nil && r.inOfficeHours(t) && r.Busy != nil && (r.Busy.Kind == "work" || r.Busy.Kind == "move") {
+		if r.Roll(DefaultTuning.ManagerNoticeProb) {
+			r.startManagerLadder(t)
+		}
 	}
 
 	for i := range r.Risks {
@@ -276,10 +294,7 @@ func (r *Run) tick(t, dt int64, away bool, rep *DayReport) {
 				text = ri.WorstCase
 			}
 			r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "event", AtMin: t, Text: text, Source: "risk:" + ri.ID})
-			r.Todos = append(r.Todos, Todo{
-				ID: fmt.Sprintf("todo-%d-risk-%s", r.CurrentDay, ri.ID), Day: r.CurrentDay,
-				Text: text, Source: "risk:" + ri.ID,
-			})
+			r.addPaper(text, "risk:"+ri.ID)
 		}
 	}
 

@@ -3,7 +3,6 @@ package engine
 import (
 	"encoding/json"
 	"math"
-	"strings"
 	"testing"
 )
 
@@ -67,7 +66,14 @@ func TestPickHonoursWeights(t *testing.T) {
 // ---------- the minute clock (§3.1) ----------
 
 func TestCatchUpResolvesDaysAndBills(t *testing.T) {
-	r := newTestRun()
+	// Day 30 must land on a calendar 1st (§4.6 replaces the old
+	// every-30-days rule with the real calendar), so this run starts a day
+	// later than newTestRun's (1970-01-02, not -01): 30 days on is 1970-02-01.
+	r := NewRun("r1", 42, 1_000_000+86_400_000, Player{
+		Idea: "invoicing for freelancers", Age: 30, Savings: 500_000, Technical: true,
+		Segment:            SegmentB2BSaaS,
+		MonthlyObligations: []Obligation{{Label: "rent", Amount: 30_000}, {Label: "EMI", Amount: 20_000}},
+	})
 	r.TimeScaleMs = 1000
 	reps := r.CatchUp(r.StartedAt+30*1000, 0)
 	// Every day the ticks pass through gets a report, even one with nothing
@@ -134,8 +140,8 @@ func TestPendingEventsRollAndSurface(t *testing.T) {
 	if len(fired) != 1 || fired[0] != "Customer asks for a GST invoice" {
 		t.Fatalf("fired = %v", fired)
 	}
-	if len(r.View().Todos) != 1 {
-		t.Fatalf("expected the event to become a todo, got %d", len(r.View().Todos))
+	if len(r.View().Inbox) != 1 {
+		t.Fatalf("expected the event to become a paper, got %d", len(r.View().Inbox))
 	}
 }
 
@@ -202,6 +208,49 @@ func TestDayReportDawnedOnlyOnDayCross(t *testing.T) {
 	for _, rep := range reps {
 		if rep.Dawned {
 			t.Fatalf("further into day 1 reported Dawned again: %+v", rep)
+		}
+	}
+}
+
+// TestSpendMinutesCrossingMidnightStillDawns is the fix for a finding:
+// spendMinutes (a talk, an open) jumps CurrentMin straight forward, unlike
+// CatchUp's tick-by-tick walk, so a jump that crosses midnight without ever
+// landing exactly on it used to skip that day's dawn — its ledger card, cup
+// reset and day's deal — entirely.
+func TestSpendMinutesCrossingMidnightStillDawns(t *testing.T) {
+	r := newTestRun()
+	r.CurrentMin = 1410 // 5:30am, day 0
+	r.CurrentDay = 0
+	r.Body.CupsToday = 3
+	r.spendMinutes(1410, 65) // 65 min, landing at 1475: past 1440, never on it
+	if r.CurrentMin != 1475 {
+		t.Fatalf("CurrentMin = %d, want 1475", r.CurrentMin)
+	}
+	if r.CurrentDay != 1 {
+		t.Fatalf("CurrentDay = %d, want 1", r.CurrentDay)
+	}
+	if r.LastDawnDay != 1 {
+		t.Fatalf("LastDawnDay = %d, want 1: dawn never ran", r.LastDawnDay)
+	}
+	if r.Body.CupsToday != 0 {
+		t.Fatalf("CupsToday = %d, want 0: dawn's reset never ran", r.Body.CupsToday)
+	}
+	found := false
+	for _, e := range r.Log {
+		if e.Kind == "ledger" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no ledger entry: dawn never ran")
+	}
+
+	// A second jump, later the same day, must not dawn again.
+	before := len(r.Log)
+	r.spendMinutes(r.CurrentMin, 10)
+	for _, e := range r.Log[before:] {
+		if e.Kind == "ledger" {
+			t.Fatal("dawn ran a second time within the same day")
 		}
 	}
 }
@@ -946,7 +995,7 @@ func TestPluginsCannotTouchCoreState(t *testing.T) {
 	if len(res.Rejected) != 5 { // minutes, narration, money, users, metric
 		t.Fatalf("expected 5 rejections, got %d: %+v", len(res.Rejected), res.Rejected)
 	}
-	if len(r.Todos) != 1 || len(r.Pending) != 1 || len(r.NPCs) != 1 {
+	if len(r.Inbox) != 1 || len(r.Pending) != 1 || len(r.NPCs) != 1 {
 		t.Fatal("plugin additions not applied")
 	}
 }
@@ -1060,11 +1109,11 @@ func TestChangesWhitelist(t *testing.T) {
 
 func TestLetGoRecordsMissedThing(t *testing.T) {
 	r := newTestRun()
-	r.Todos = append(r.Todos, Todo{ID: "todo-1-x", Day: 0, Text: "Call the CA"})
+	r.addPaper("Call the CA", "llm")
 	if err := r.LetGo(0); err != nil {
 		t.Fatal(err)
 	}
-	if !r.Todos[0].Dismissed {
+	if r.Inbox[0].State != MsgLetGo {
 		t.Fatal("paper not dismissed")
 	}
 	if len(r.Missed) != 1 || r.Missed[0].What != "Call the CA" {
@@ -1077,14 +1126,12 @@ func TestLetGoRecordsMissedThing(t *testing.T) {
 
 func TestCloseTodoViaAboutAndTodoClose(t *testing.T) {
 	r := newTestRun()
-	r.Todos = append(r.Todos,
-		Todo{ID: "todo-1-a", Day: 0, Text: "Reply to Meera"},
-		Todo{ID: "todo-1-b", Day: 0, Text: "Chase the agency"},
-	)
-	if err := r.CloseTodo(0); err != nil {
+	r.addPaper("Reply to Meera", "llm")
+	r.addPaper("Chase the agency", "llm")
+	if err := r.CloseMessage(0); err != nil {
 		t.Fatal(err)
 	}
-	if !r.Todos[0].Done {
+	if r.Inbox[0].State != MsgAnswered {
 		t.Fatal("paper taken up was not closed")
 	}
 
@@ -1092,19 +1139,19 @@ func TestCloseTodoViaAboutAndTodoClose(t *testing.T) {
 	if len(res.Rejected) != 0 {
 		t.Fatalf("todo_close rejected: %+v", res.Rejected)
 	}
-	if !r.Todos[1].Done {
+	if r.Inbox[1].State != MsgAnswered {
 		t.Fatal("todo_close did not close its paper")
 	}
 }
 
 func TestPluginsCannotUseTodoClose(t *testing.T) {
 	r := newTestRun()
-	r.Todos = append(r.Todos, Todo{ID: "todo-1-a", Day: 0, Text: "Reply to Meera"})
+	r.addPaper("Reply to Meera", "llm")
 	res := r.Apply(Proposal{Deltas: []Delta{{Op: "todo_close", Key: "t0"}}}, Source{Kind: "plugin", Name: "notepad"})
 	if len(res.Rejected) != 1 {
 		t.Fatalf("expected todo_close to be rejected from a plugin: %+v", res.Rejected)
 	}
-	if r.Todos[0].Done {
+	if r.Inbox[0].State == MsgAnswered {
 		t.Fatal("plugin closed a paper")
 	}
 }
@@ -1159,13 +1206,74 @@ func TestMigrateOldRunShape(t *testing.T) {
 	}
 }
 
+// TestMigrateConvertsTodosEvenWithStartDateAlreadySet is the fix for a
+// finding: Migrate returned before converting `todos` whenever StartDate was
+// already set, which is true of every run saved by milestone 1 (the minute
+// clock, and so StartDate, already existed then) that still had a `todos`
+// array, since Inbox didn't exist yet — losing every open todo on load. It
+// also checks LastDawnDay is backfilled from the day already reached, so the
+// same load doesn't replay every dawn since day 1 at once (a second,
+// unrelated new-field migration finding this same review raised).
+func TestMigrateConvertsTodosEvenWithStartDateAlreadySet(t *testing.T) {
+	old := []byte(`{
+		"id": "old2", "seed": 7, "started_at": 1000000, "start_date": "2026-01-01",
+		"time_scale_ms": 3600000, "current_min": 7200, "current_day": 5,
+		"status": "active", "player": {"idea": "x"}, "world": {"money": 42},
+		"todos": [
+			{"day": 1, "text": "open todo", "source": "llm"},
+			{"day": 2, "text": "done todo", "source": "llm", "done": true},
+			{"day": 3, "text": "dismissed todo", "source": "llm", "dismissed": true}
+		]
+	}`)
+	var r Run
+	if err := json.Unmarshal(old, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.StartDate == "" {
+		t.Fatal("fixture should already look like a milestone-1 save (StartDate set)")
+	}
+	r.Migrate(old)
+
+	if len(r.Inbox) != 3 {
+		t.Fatalf("expected all 3 todos converted to papers, got %+v", r.Inbox)
+	}
+	byText := map[string]Message{}
+	for _, m := range r.Inbox {
+		byText[m.Text] = m
+	}
+	if byText["open todo"].State != MsgUnread {
+		t.Fatalf("an open todo should stay open: %+v", byText["open todo"])
+	}
+	if byText["done todo"].State != MsgAnswered {
+		t.Fatalf("a done todo should stay closed: %+v", byText["done todo"])
+	}
+	if byText["dismissed todo"].State != MsgLetGo {
+		t.Fatalf("a dismissed todo should stay let go: %+v", byText["dismissed todo"])
+	}
+
+	if r.LastDawnDay != 5 {
+		t.Fatalf("LastDawnDay = %d, want 5 (the day already reached, so nothing replays)", r.LastDawnDay)
+	}
+
+	// A run that already has Inbox entries of its own is untouched (the
+	// StartDate-shape guard on the rest of Migrate is unaffected).
+	r.Inbox = append(r.Inbox, Message{Channel: "paper", Text: "already migrated"})
+	r.Migrate(old)
+	if len(r.Inbox) != 4 {
+		t.Fatalf("todos should not convert again once Inbox is non-empty: %+v", r.Inbox)
+	}
+}
+
 func TestViewIsLeakSafe(t *testing.T) {
 	r := newTestRun()
-	r.NPCs = []NPC{{ID: "npc-1", Name: "Papa", Relation: "father", Disposition: 0.7, Source: "player"}}
-	r.Todos = []Todo{
-		{ID: "todo-0-risk-gst", Day: 0, Text: "GST notice", Source: "risk:gst"},
-		{ID: "todo-1-x", Day: 1, Text: "Notepad reminder", Source: "plugin:notepad"},
-	}
+	r.NPCs = []NPC{{ID: "npc-1", Name: "Papa", Relation: "father", Disposition: 0.7, Source: "player", Archetype: "practical_parent"}}
+	r.addPaper("GST notice", "risk:gst")
+	r.addPaper("Notepad reminder", "plugin:notepad")
+	// A message no app has opened yet: its subject/text/ask must not appear
+	// in the view at all (§13's "Left out"), whatever channel or hidden
+	// fields it carries.
+	r.Inbox = append(r.Inbox, Message{Channel: "email", From: "npc-1", Subject: "secret subject", Text: "secret text",
+		Ask: &Ask{Question: "secret question?"}, State: MsgUnread, Ladder: "family", Rung: 2, Template: "family.checkin"})
 	r.Log = []LogEntry{
 		{Day: 0, Kind: "narration", Text: "x", Source: "llm"},
 		{Day: 0, Kind: "event", Text: "y", Source: "risk:gst"},
@@ -1174,23 +1282,22 @@ func TestViewIsLeakSafe(t *testing.T) {
 	}
 	v := r.View()
 
-	if v.KnownNPCs[0].Disposition != 0 || v.KnownNPCs[0].Source != "" {
+	if v.KnownNPCs[0].Disposition != 0 || v.KnownNPCs[0].Source != "" || v.KnownNPCs[0].Archetype != "" {
 		t.Fatalf("npc leaked: %+v", v.KnownNPCs[0])
 	}
-	if v.Todos[0].ID != "t0" || v.Todos[0].Source != "" {
-		t.Fatalf("todo 0 leaked: %+v", v.Todos[0])
+	if v.Inbox[0].ID != "t0" {
+		t.Fatalf("paper 0 id wrong: %+v", v.Inbox[0])
 	}
-	if v.Todos[1].ID != "t1" || v.Todos[1].Source != "plugin:notepad" {
-		t.Fatalf("todo 1 wrong: %+v", v.Todos[1])
+	if v.Inbox[1].ID != "t1" {
+		t.Fatalf("paper 1 id wrong: %+v", v.Inbox[1])
 	}
 	for _, e := range v.Log {
 		if e.Source != "" && e.Source != "plugin:notepad" {
 			t.Fatalf("log source leaked: %q", e.Source)
 		}
 	}
-	for _, td := range v.Todos {
-		if strings.Contains(td.ID, "risk") {
-			t.Fatalf("stored todo id (embeds a risk id) leaked: %q", td.ID)
-		}
+	unread := v.Inbox[2]
+	if unread.Subject != "" || unread.Text != "" || unread.Ask != nil {
+		t.Fatalf("an unopened message leaked its content: %+v", unread)
 	}
 }

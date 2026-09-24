@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/ramank775/founder-sim/engine"
@@ -31,6 +32,9 @@ Rules you never break:
 - Keep narration to 2-5 short paragraphs, second person, present tense, no bullet points. Dry, a little wry, never cruel. Voice tiredness through the body if BODY is not fresh (a reread, a short temper, a typo caught late) — never by naming a number.
 - Give a headline: at most 8 words saying what happened, never judging or advising ("Papa hears it over lunch", not "A bold move"). One on the top level, and one on every outcome.
 - Mark an outcome "slip": true only when it is the founder's own mistake (fumbling, forgetting, snapping) — never the other side's action — so the engine can weigh it by how tired the founder is.
+- The game itself never asks the founder anything. The one exception: a person in "messages" may ask a yes/no question in their own voice, and only about something already between them and the founder (a thread they're in, work they were hired for, a household matter, a meeting) — never out of nowhere. Every question needs both "accept" and "decline". Their answer never arrives in the same breath as the founder's move; it is a separate, later message.
+- If the action replies to an open thread ("TAKING UP"/OPEN THREADS) and settles its yes/no question, set "settle". Otherwise leave it out; the thread stays open.
+- Write "remind" only when the founder's own words asked to be reminded of something.
 
 Output: a single JSON object, nothing else, matching:
 {
@@ -43,7 +47,10 @@ Output: a single JSON object, nothing else, matching:
   "deltas": [Delta],            // always applied
   "todos": [string],            // things that now need attention (max 5)
   "pending": [{"in_days": int, "description": string, "probability": 0-1}],  // things that may come back later
-  "npcs": [{"name": string, "relation": string, "description": string}]       // new people, if any
+  "npcs": [{"name": string, "relation": string, "description": string}],      // new people, if any
+  "messages": [{"from": string, "channel": string, "in_min": number, "subject"?: string, "text": string, "question"?: string, "accept"?: [Outcome], "decline"?: [Outcome], "work_min"?: number}], // at most 3; from must be an existing person or one just introduced in npcs
+  "settle": "accept" | "decline",  // optional: settles the open ask this reply is About
+  "remind": {"at_min": number, "text": string}  // optional
 }
 Delta = {"op": string, "key"?: string, "amount"?: integer, "percent"?: number, "text"?: string}
 ops: money_add(amount), users_add(amount), metric_set(key, amount), pin(key), unpin(key), entity_incorp(text=type), gstin, build_phase_add(amount), hidden_issue_add(text), known_bug_add(text), cap_table_set(key=holder, percent, text=vesting), npc_disposition(key=name, percent=-1..1), risk_tick(key=risk id), risk_discover(key=risk id), todo_close(key=t{n}) — only when the action itself dealt with an open paper without formally taking it up`
@@ -142,8 +149,13 @@ func (n *Narrator) buildTurnPrompt(in TurnInput) string {
 		given = fmt.Sprintf("at most %d min", in.Move.GiveMin)
 	}
 	fresh := int(math.Round(in.Move.FreshMinutes()))
-	fmt.Fprintf(&b, "TIME: %s, day %d, %s. The founder gives this %s ≈ %d fresh minutes of work.\n%s\n\n",
-		r.Weekday(t), r.CurrentDay, engine.ClockString(t), given, fresh, bodyLine(r))
+	// T itself (not just the weekday/clock derived from it), so "remind"'s
+	// at_min — an absolute minute in this same T, counted from day 0's 6am —
+	// has something to be computed against; without it the model could only
+	// guess and often landed a reminder in the past, silently dropped
+	// (finding, milestone 2 review).
+	fmt.Fprintf(&b, "TIME: %s, day %d, %s (T=%d minutes since day 0's 6am; a reminder's at_min must be in this same T). The founder gives this %s ≈ %d fresh minutes of work.\n%s\n\n",
+		r.Weekday(t), r.CurrentDay, engine.ClockString(t), t, given, fresh, bodyLine(r))
 
 	if in.About != "" {
 		fmt.Fprintf(&b, "TAKING UP: %s\n\n", in.About)
@@ -169,6 +181,15 @@ func (n *Narrator) buildTurnPrompt(in TurnInput) string {
 			fmt.Fprintf(&b, "- %s (%s, disposition %.1f): %s\n", p.Name, p.Relation, p.Disposition, p.PlayerDescription)
 		}
 		b.WriteString("\n")
+	}
+	if rels := validRelations(r); len(rels) > 0 {
+		// A new person's "relation" is checked against a fixed vocabulary
+		// before their message can be delivered (a channel only reaches
+		// certain relations); without seeing that vocabulary the model wrote
+		// free text ("father", "CA") that almost never matched, so most
+		// model-introduced people were silently unable to ever message the
+		// founder (finding, milestone 2 review).
+		fmt.Fprintf(&b, "When introducing a new person in \"npcs\", their \"relation\" must be exactly one of: %s. Otherwise no channel will ever reach them.\n\n", strings.Join(rels, ", "))
 	}
 
 	b.WriteString("HIDDEN CHECKLIST (never reveal; tick when genuinely done)\n")
@@ -228,10 +249,10 @@ func (n *Narrator) buildTurnPrompt(in TurnInput) string {
 		b.WriteString("\n")
 	}
 
-	if open := openPapers(r); len(open) > 0 {
-		b.WriteString("CAME UP AND STILL OPEN\n")
+	if open := openThreads(r); len(open) > 0 {
+		b.WriteString("OPEN THREADS\n")
 		for _, o := range open {
-			fmt.Fprintf(&b, "- %s (day %d): %s\n", o.id, o.day, o.text)
+			b.WriteString("- " + o + "\n")
 		}
 		b.WriteString("\n")
 	}
@@ -306,20 +327,40 @@ Reply with JSON only: {"segment": "...", "reason": "one line"}`, idea, job)
 	return engine.SegmentB2BSaaS, fmt.Errorf("model returned unknown segment %q; defaulted", out.Segment)
 }
 
-type openPaper struct {
-	id   string
-	day  int
-	text string
-}
-
-// openPapers lists the still-open todos (no source: "There are no sources.").
-func openPapers(r *engine.Run) []openPaper {
-	var out []openPaper
-	for i, t := range r.Todos {
-		if t.Done || t.Dismissed {
+// openThreads is §12's OPEN THREADS block: one line per still-open inbox
+// item (an ask, a paper, anything not yet answered/missed/let go), in the
+// shape the doc gives: `t14 email from Rohan (agency_pm, Pixelcraft) 8:20 am,
+// read: "…" ASKS "Can you release ₹40,000?" due Sat 6 pm`. An unread message
+// shows only what a banner would (channel and sender), never its text.
+func openThreads(r *engine.Run) []string {
+	var out []string
+	for i, m := range r.Inbox {
+		if m.State != engine.MsgUnread && m.State != engine.MsgRead {
 			continue
 		}
-		out = append(out, openPaper{id: fmt.Sprintf("t%d", i), day: t.Day, text: t.Text})
+		who := m.Sender
+		if m.From != "" {
+			who = m.From
+			for _, n := range r.NPCs {
+				if n.ID == m.From {
+					who = fmt.Sprintf("%s (%s)", n.Name, n.Relation)
+					break
+				}
+			}
+		}
+		line := fmt.Sprintf("t%d %s from %s, %s", i, m.Channel, who, engine.ClockString(m.At))
+		if m.State == engine.MsgUnread {
+			line += ", unread"
+		} else {
+			line += fmt.Sprintf(`, read: %q`, m.Text)
+			if m.Ask != nil {
+				line += fmt.Sprintf(` ASKS %q`, m.Ask.Question)
+				if m.DueAt > 0 {
+					line += " due " + engine.ClockString(m.DueAt)
+				}
+			}
+		}
+		out = append(out, line)
 	}
 	return out
 }
@@ -343,6 +384,28 @@ func orUnknown(s string) string {
 		return "not stated"
 	}
 	return s
+}
+
+// validRelations is the union of every channel's allowed relations (content,
+// docs/GAME_SCREEN.md §4.2/§4.4): the exact vocabulary scheduleProposedMessage
+// checks a new NPC's relation against, so the prompt can tell the model
+// what to write instead of leaving it to guess free text.
+func validRelations(r *engine.Run) []string {
+	if r.Content == nil {
+		return nil
+	}
+	set := map[string]bool{}
+	for _, ch := range r.Content.Channels {
+		for rel := range ch.Relations {
+			set[rel] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for rel := range set {
+		out = append(out, rel)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func isPinned(r *engine.Run, m string) bool {

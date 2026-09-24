@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ramank775/founder-sim/bridge"
+	"github.com/ramank775/founder-sim/engine"
 	"github.com/ramank775/founder-sim/internal/auth"
 	"github.com/ramank775/founder-sim/internal/game"
 	"github.com/ramank775/founder-sim/internal/llm"
@@ -134,8 +135,12 @@ func TestWholeLoop(t *testing.T) {
 	if code != 200 || !strings.Contains(body, "Tell my father") || !strings.Contains(body, "raw model output") {
 		t.Fatalf("act failed: %d\n%s", code, body)
 	}
-	if !strings.Contains(body, "busy until") {
-		t.Fatalf("the landed move should leave the founder busy:\n%s", body)
+	// The HUD lives outside #game now (finding: it used to scroll away with
+	// the log, since it sat inside #game), so "busy until" shows on its own
+	// fragment, not on /act's own #game response.
+	_, hud := get(t, c, runURL+"/hud")
+	if !strings.Contains(hud, "busy until") {
+		t.Fatalf("the landed move should leave the founder busy:\n%s", hud)
 	}
 
 	// Money hidden until pinned; checking the bank is allowed even mid-move
@@ -244,6 +249,13 @@ func TestClassicHUDTopBarPauseAndPoll(t *testing.T) {
 	if hudAt, logAt := strings.Index(body, `id="hud"`), strings.Index(body, `class="log"`); hudAt < 0 || logAt < 0 || hudAt > logAt {
 		t.Fatalf("HUD is not above the log:\n%s", body)
 	}
+	// The HUD must sit outside #game (finding): nested inside it, the sticky
+	// bar scrolled away with #game once the page grew past a phone screen,
+	// since a sticky element can't stay pinned once its own container has
+	// scrolled out of view.
+	if hudAt, gameAt := strings.Index(body, `id="hud"`), strings.Index(body, `id="game"`); gameAt < 0 || hudAt > gameAt {
+		t.Fatalf("HUD is not outside #game:\n%s", body)
+	}
 	if strings.Contains(body, "cups today") {
 		t.Fatal("cups line should be hidden at zero cups")
 	}
@@ -255,18 +267,24 @@ func TestClassicHUDTopBarPauseAndPoll(t *testing.T) {
 	}
 
 	// A cup shows the count once there is one (finding: the cups line was
-	// unconditional before, always reading "0 cups today").
-	_, body = post(t, c, runURL+"/coffee", nil, true)
+	// unconditional before, always reading "0 cups today"). The HUD lives
+	// outside #game (finding: it used to scroll away with the log, since it
+	// sat inside #game), so it's checked on its own fragment, not on the
+	// action's own #game response.
+	post(t, c, runURL+"/coffee", nil, true)
+	_, body = get(t, c, runURL+"/hud")
 	if !strings.Contains(body, "1 cup today") {
 		t.Fatalf("cup not shown:\n%s", body)
 	}
 
 	// Pause, then Resume, through the classic routes (finding).
-	_, body = post(t, c, runURL+"/pause", nil, true)
+	post(t, c, runURL+"/pause", nil, true)
+	_, body = get(t, c, runURL+"/hud")
 	if !strings.Contains(body, ">Resume<") {
 		t.Fatalf("pause did not flip the control:\n%s", body)
 	}
-	_, body = post(t, c, runURL+"/resume", nil, true)
+	post(t, c, runURL+"/resume", nil, true)
+	_, body = get(t, c, runURL+"/hud")
 	if !strings.Contains(body, ">Pause<") {
 		t.Fatalf("resume did not flip the control back:\n%s", body)
 	}
@@ -275,6 +293,140 @@ func TestClassicHUDTopBarPauseAndPoll(t *testing.T) {
 	code, body = get(t, c, runURL+"/hud")
 	if code != 200 || !strings.Contains(body, `id="hud"`) {
 		t.Fatalf("hud poll: %d\n%s", code, body)
+	}
+}
+
+// TestHUDShowsRingingCallAndAnswers is the fix for a finding: a present
+// player only ever saw the HUD's own 5s poll auto-refresh; #game (which held
+// the ringing call itself and its Answer button) never did, so a call could
+// ring out and be missed while the player sat right there.
+func TestHUDShowsRingingCallAndAnswers(t *testing.T) {
+	ts, g := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+
+	_, body := post(t, c, ts.URL+"/login", url.Values{"email": {"ringing@example.com"}}, false)
+	m := regexp.MustCompile(`href="(` + regexp.QuoteMeta(ts.URL) + `/login/[a-f0-9]+)"`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("no magic link in page:\n%s", body)
+	}
+	get(t, c, m[1])
+	post(t, c, ts.URL+"/settings", url.Values{"base_url": {"http://fake"}, "model": {"fake"}, "api_key": {"sk-secret"}}, false)
+
+	resp, err := c.PostForm(ts.URL+"/new", url.Values{
+		"job": {"backend dev"}, "idea": {"A ringing phone"}, "technical": {"yes"},
+		"age": {"30"}, "marital": {"single"}, "kids": {"none"}, "savings": {"1,00,000"},
+		"time_scale_ms": {"10000"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runURL := resp.Request.URL.String()
+	resp.Body.Close()
+	runID := strings.TrimPrefix(runURL, ts.URL+"/run/")
+
+	ctx := context.Background()
+	rec, err := g.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Run.Inbox) != 0 {
+		t.Fatalf("expected an empty inbox on a fresh run, got %+v", rec.Run.Inbox)
+	}
+	rec.Run.NPCs = append(rec.Run.NPCs, engine.NPC{ID: "npc-1", Name: "Amma", Relation: "parent"})
+	rec.Run.Inbox = append(rec.Run.Inbox, engine.Message{
+		Channel: "call", From: "npc-1", At: rec.Run.CurrentMin, State: engine.MsgUnread,
+		UntilMin: rec.Run.CurrentMin + 10,
+		Ask:      &engine.Ask{Question: "Pick up?", Accept: []engine.Outcome{{Weight: 1}}, Decline: []engine.Outcome{{Weight: 1}}},
+	})
+	if err := g.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+
+	_, hud := get(t, c, runURL+"/hud")
+	if !strings.Contains(hud, "Amma") || !strings.Contains(hud, "calling") || !strings.Contains(hud, "Pick up") {
+		t.Fatalf("HUD should show the ringing call with an answerable button:\n%s", hud)
+	}
+
+	code, _ := post(t, c, runURL+"/answer", url.Values{"id": {"t0"}, "choice": {"accept"}}, true)
+	if code != 200 {
+		t.Fatalf("answering the call from the HUD's own button: %d", code)
+	}
+	_, hud = get(t, c, runURL+"/hud")
+	if strings.Contains(hud, "calling") {
+		t.Fatalf("an answered call should stop ringing in the HUD:\n%s", hud)
+	}
+}
+
+// TestClassicAddToWhiteboardFromInboxItem is the fix for two findings: the
+// classic "add to whiteboard" button posts op=add and src with no text, and
+// the classic handler used to pass that empty text straight through and
+// always 400 (htmx does not swap a 4xx, so the button silently did nothing);
+// and the derived line used to fall back to a game-written "Follow up"
+// rather than leaving genuinely nothing to say as nothing.
+func TestClassicAddToWhiteboardFromInboxItem(t *testing.T) {
+	ts, g := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+
+	_, body := post(t, c, ts.URL+"/login", url.Values{"email": {"board@example.com"}}, false)
+	m := regexp.MustCompile(`href="(` + regexp.QuoteMeta(ts.URL) + `/login/[a-f0-9]+)"`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("no magic link in page:\n%s", body)
+	}
+	get(t, c, m[1])
+	post(t, c, ts.URL+"/settings", url.Values{"base_url": {"http://fake"}, "model": {"fake"}, "api_key": {"sk-secret"}}, false)
+
+	resp, err := c.PostForm(ts.URL+"/new", url.Values{
+		"job": {"backend dev"}, "idea": {"A whiteboard"}, "technical": {"yes"},
+		"age": {"30"}, "marital": {"single"}, "kids": {"none"}, "savings": {"1,00,000"},
+		"time_scale_ms": {"10000"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runURL := resp.Request.URL.String()
+	resp.Body.Close()
+	runID := strings.TrimPrefix(runURL, ts.URL+"/run/")
+
+	ctx := context.Background()
+	rec, err := g.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := rec.Run.CurrentMin + 3*1440 + 60 // a few days out, so the weekday actually matters
+	rec.Run.Inbox = append(rec.Run.Inbox,
+		// t0: a real sender and subject, opened, with a due date.
+		engine.Message{Channel: "whatsapp", Sender: "Landlord", Subject: "Rent", DueAt: due,
+			State: engine.MsgRead, Opened: true},
+		// t1: an unopened, sender-less paper — nothing to derive a line from.
+		engine.Message{Channel: "paper", Text: "A paper nobody has read", State: engine.MsgUnread})
+	if err := g.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := post(t, c, runURL+"/board", url.Values{"op": {"add"}, "src": {"t0"}}, true)
+	if code != 200 {
+		t.Fatalf("add to whiteboard from an inbox item: %d\n%s", code, body)
+	}
+	if !strings.Contains(body, "Landlord · Rent") {
+		t.Fatalf("whiteboard line should be derived from the sender and subject, got:\n%s", body)
+	}
+	if !strings.Contains(body, "· by "+rec.Run.Weekday(due).String()[:3]+" ") {
+		t.Fatalf("whiteboard due line should name the weekday, got:\n%s", body)
+	}
+	if strings.Contains(body, "Follow up") {
+		t.Fatalf("whiteboard should never write placeholder text:\n%s", body)
+	}
+	if strings.Contains(body, "add a line") {
+		t.Fatalf("the whiteboard's own add box should carry no placeholder copy:\n%s", body)
+	}
+
+	// A message with nothing to derive a line from stays a rejection, not a
+	// fabricated line.
+	code, _ = post(t, c, runURL+"/board", url.Values{"op": {"add"}, "src": {"t1"}}, true)
+	if code != http.StatusBadRequest {
+		t.Fatalf("adding from a sender-less unopened paper should be refused, got %d", code)
 	}
 }
 

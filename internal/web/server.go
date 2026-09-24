@@ -114,6 +114,9 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /run/{id}/sleep", s.withRun(s.sleep))
 	m.HandleFunc("POST /run/{id}/wake", s.withRun(s.wake))
 	m.HandleFunc("POST /run/{id}/balance", s.withRun(s.balance))
+	m.HandleFunc("POST /run/{id}/open", s.withRun(s.open))
+	m.HandleFunc("POST /run/{id}/answer", s.withRun(s.answer))
+	m.HandleFunc("POST /run/{id}/board", s.withRun(s.board))
 	m.HandleFunc("POST /run/{id}/pin", s.withRun(s.pin))
 	m.HandleFunc("POST /run/{id}/pause", s.withRun(s.pauseRun))
 	m.HandleFunc("POST /run/{id}/resume", s.withRun(s.resumeRun))
@@ -352,14 +355,55 @@ func (s *Server) runData(r *http.Request, p *store.Player, rec *store.RunRecord,
 			tools = append(tools, toolView{Plugin: name, Spec: sp})
 		}
 	}
+	view := run.View()
 	d := map[string]any{
-		"Player": p, "Run": run, "View": run.View(), "Tools": tools, "Dev": s.Dev,
-		"Log": lastN(run.Log, 40),
+		"Player": p, "Run": run, "View": view, "Tools": tools, "Dev": s.Dev,
+		"Log": lastN(run.Log, 40), "Inbox": groupInbox(view), "Board": rec.Board,
+		// Clock is T mapped from real now, not the stored, tick-quantized
+		// CurrentMin: CatchUp only stops on a 15-minute grid line, so
+		// CurrentMin itself can sit up to 14 minutes ahead of "now" and hold
+		// there till the next grid line — the sticky bar's clock jumping
+		// ahead of, then waiting on, real time (finding, milestone 2
+		// review). Only the display changes here; CatchUp's own stepping is
+		// untouched.
+		"Clock": engine.ClockString(run.MinuteAt(s.Game.NowMs())),
 	}
 	for k, v := range extra {
 		d[k] = v
 	}
 	return d
+}
+
+// inboxGroup is one app's worth of messages, for the classic view's plain
+// "grouped by app" list (docs/GAME_SCREEN.md §14 milestone 2, simplified for
+// the classic view per the milestone brief: no apps drawer, no thread cards).
+type inboxGroup struct {
+	Channel string
+	Label   string
+	Unread  int
+	Items   []engine.MessageView
+}
+
+func groupInbox(view engine.PlayerView) []inboxGroup {
+	order := []string{}
+	groups := map[string]*inboxGroup{}
+	for _, m := range view.Inbox {
+		g, ok := groups[m.Channel]
+		if !ok {
+			g = &inboxGroup{Channel: m.Channel, Label: channelLabel(m.Channel)}
+			groups[m.Channel] = g
+			order = append(order, m.Channel)
+		}
+		if m.State == engine.MsgUnread {
+			g.Unread++
+		}
+		g.Items = append(g.Items, m)
+	}
+	out := make([]inboxGroup, 0, len(order))
+	for _, ch := range order {
+		out = append(out, *groups[ch])
+	}
+	return out
 }
 
 func lastN(l []engine.LogEntry, n int) []engine.LogEntry {
@@ -397,7 +441,7 @@ func (s *Server) act(w http.ResponseWriter, r *http.Request, p *store.Player, re
 		return
 	}
 	giveMin, _ := strconv.ParseInt(r.FormValue("give_min"), 10, 64)
-	res, err := s.Game.Turn(r.Context(), p, cfg, rec, r.FormValue("action"), giveMin)
+	res, err := s.Game.Turn(r.Context(), p, cfg, rec, r.FormValue("action"), r.FormValue("about"), giveMin)
 	if err != nil {
 		s.fail(w, r, http.StatusBadRequest, err.Error())
 		return
@@ -480,6 +524,45 @@ func (s *Server) balance(w http.ResponseWriter, r *http.Request, p *store.Player
 	}
 	rec = fresh
 	s.render(w, "frag_turn.html", s.runData(r, p, rec, map[string]any{"Balance": rec.Run.World.Money, "BalanceCost": !pinned, "ShowBalance": true}))
+}
+
+// open is checking an app (§7.3): a channel's own check cost, no model call.
+func (s *Server) open(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	fresh, err := s.Game.Open(r.Context(), rec.Run.ID, r.FormValue("channel"))
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
+}
+
+// answer is Accept or Decline on an inbox message (§4.4): no model call.
+func (s *Server) answer(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	fresh, err := s.Game.Answer(r.Context(), rec.Run.ID, r.FormValue("id"), r.FormValue("choice"))
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
+}
+
+// board is the whiteboard (§7.4): player state only, no model call, engine.Run
+// untouched.
+func (s *Server) board(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	op, text, src := r.FormValue("op"), r.FormValue("text"), r.FormValue("src")
+	if op == "add" && strings.TrimSpace(text) == "" && src != "" {
+		// "add to whiteboard" on an inbox item sends only op and src, no
+		// text — the same as the JSON API's apiBoard, which fills in a
+		// derived line; the classic handler skipped that and always 400'd on
+		// this button (finding, milestone 2 review).
+		text = defaultBoardLine(rec.Run, src)
+	}
+	fresh, err := s.Game.Board(r.Context(), rec.Run.ID, op, r.FormValue("id"), text, src, r.FormValue("to"))
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
 }
 
 func (s *Server) pin(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {

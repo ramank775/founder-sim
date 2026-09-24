@@ -1,0 +1,10 @@
+{"id": "whatsapp", "label": "WhatsApp", "weights": {"b2b_saas": 1, "b2c": 1, "deep_tech": 1}, "open_min": 3, "relations": ["parent", "spouse", "friend", "flatmate", "landlord", "agency project manager", "chartered accountant", "customer"], "provenance": "invented"}
+{"id": "email", "label": "Mail", "weights": {"b2b_saas": 1, "b2c": 0.5, "deep_tech": 0.8}, "open_min": 5, "relations": ["chartered accountant", "agency project manager", "customer procurement", "hr", "government reviewer", "bank relationship manager"], "provenance": "invented"}
+{"id": "linkedin", "label": "LinkedIn", "weights": {"b2b_saas": 0.9, "b2c": 0.3, "deep_tech": 0.7}, "open_min": 8, "feed": true, "relations": ["recruiter", "candidate", "customer"], "provenance": "invented"}
+{"id": "instagram", "label": "Instagram", "weights": {"b2b_saas": 0.1, "b2c": 1, "deep_tech": 0.2}, "open_min": 8, "feed": true, "relations": ["customer", "friend"], "provenance": "invented"}
+{"id": "x", "label": "X", "weights": {"b2b_saas": 0.4, "b2c": 0.6, "deep_tech": 0.8}, "open_min": 8, "feed": true, "relations": ["customer", "friend"], "provenance": "invented"}
+{"id": "sms", "label": "Messages", "weights": {"b2b_saas": 1, "b2c": 1, "deep_tech": 1}, "open_min": 1, "provenance": "invented"}
+{"id": "call", "label": "Phone", "weights": {"b2b_saas": 1, "b2c": 1, "deep_tech": 1}, "open_min": 1, "relations": ["parent", "spouse", "friend", "flatmate", "landlord", "agency project manager", "chartered accountant", "manager"], "provenance": "invented"}
+{"id": "walkin", "label": "Phone", "weights": {"b2b_saas": 1, "b2c": 1, "deep_tech": 1}, "open_min": 1, "relations": ["parent", "spouse", "friend", "flatmate", "landlord"], "provenance": "invented"}
+{"id": "reminder", "label": "Calendar", "weights": {"b2b_saas": 1, "b2c": 1, "deep_tech": 1}, "open_min": 1, "provenance": "invented"}
+{"id": "paper", "label": "Documents", "weights": {"b2b_saas": 1, "b2c": 1, "deep_tech": 1}, "open_min": 1, "provenance": "invented"}

@@ -39,7 +39,23 @@ type RunRecord struct {
 	PlayerID    string                       `json:"player_id"`
 	Run         *engine.Run                  `json:"run"`
 	PluginState map[string]map[string][]byte `json:"plugin_state"` // plugin -> key -> blob; key "" is the default
-	UpdatedAt   time.Time                    `json:"updated_at"`
+	// Board is the whiteboard (docs/GAME_SCREEN.md §7.4): player-written
+	// state, kept beside plugin state and outside engine.Run, which never
+	// reads it. At most 50 items of 140 characters (internal/game enforces
+	// both).
+	Board     []BoardItem `json:"board,omitempty"`
+	UpdatedAt time.Time   `json:"updated_at"`
+}
+
+// BoardItem is one line the player wrote on the whiteboard. Src, when set, is
+// the inbox message ("t{n}") it was added from, so tapping it can reopen that
+// thread; it is not validated against the run (a message can close, or the
+// whole run end, while the line stays).
+type BoardItem struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+	Done bool   `json:"done"`
+	Src  string `json:"src,omitempty"`
 }
 
 // RunSummary is what the run list shows.

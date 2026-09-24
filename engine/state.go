@@ -6,6 +6,7 @@ package engine
 
 import (
 	"encoding/json"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,10 @@ type Player struct {
 	MonthlyObligations []Obligation `json:"monthly_obligations"`
 	Technical          bool         `json:"technical"`
 	Segment            Segment      `json:"segment"`
+	// MonthlySalary lands by SMS on the 1st while the job still pays
+	// (docs/GAME_SCREEN.md §6). Not yet asked on the new-run form (left for
+	// whoever wires the form up); 0 means no salary SMS fires.
+	MonthlySalary int64 `json:"monthly_salary,omitempty"`
 }
 
 // Obligation is a recurring monthly cost that never pauses.
@@ -102,26 +107,25 @@ type NPC struct {
 	PlayerDescription string  `json:"player_description"`
 	Disposition       float64 `json:"disposition"` // -1..1, drifts over time
 	Source            string  `json:"source"`      // "player" | "engine" | plugin name
+	// Archetype is the content archetype/role id this NPC plays (family,
+	// manager, a flatmate...), so the day's deal and ladders know who's who.
+	// Hidden: never leaves View().
+	Archetype string `json:"archetype,omitempty"`
 }
 
 // PendingEvent is something the engine has scheduled to surface at DueMin.
+// Msg, when set, is the message that arrives when it fires (a ladder rung,
+// the model's own message, a reply, a reminder, a dealt ambient arrival);
+// nil keeps the older plain-text pending event (a risk surfacing, a
+// proposal's free-text `pending`), which becomes a paper instead.
 type PendingEvent struct {
-	ID          string  `json:"id"`
-	DueMin      int64   `json:"due_min"`
-	Source      string  `json:"source"` // risk item id, npc id, plugin name, "llm"...
-	Description string  `json:"description"`
-	Probability float64 `json:"probability"` // chance it actually fires when due; 1 = certain
-	Fired       bool    `json:"fired"`
-}
-
-// Todo is a player-visible item that came up. The engine surfaces up to ~10/day.
-type Todo struct {
-	ID        string `json:"id"`
-	Day       int    `json:"day"`
-	Text      string `json:"text"`
-	Source    string `json:"source"`
-	Done      bool   `json:"done"`
-	Dismissed bool   `json:"dismissed"`
+	ID          string   `json:"id"`
+	DueMin      int64    `json:"due_min"`
+	Source      string   `json:"source"` // risk item id, npc id, plugin name, "llm"...
+	Description string   `json:"description"`
+	Probability float64  `json:"probability"` // chance it actually fires when due; 1 = certain
+	Fired       bool     `json:"fired"`
+	Msg         *Message `json:"msg,omitempty"`
 }
 
 // MissedThing is something the player ignored. It persists in hidden state
@@ -164,6 +168,18 @@ type Run struct {
 	Status     string `json:"status"` // active | exited
 	Exit       *Exit  `json:"exit,omitempty"`
 
+	// LastDawnDay is the last day dawn has actually run for (dealt the day's
+	// arrivals, posted the ledger card, paid the 1st). CatchUp's own tick
+	// loop keeps it in step as it walks past each 1440 boundary; advanceClock
+	// also checks it, so a jump that lands past midnight without ever
+	// landing exactly on it (a talk, a check) still gets that day's dawn
+	// (docs/GAME_SCREEN.md §14 milestone 2 review finding).
+	LastDawnDay int `json:"last_dawn_day,omitempty"`
+	// NextThreadSeq mints opaque thread ids (newThread): a message's thread
+	// must never spell out the template or NPC that produced it (finding,
+	// same review).
+	NextThreadSeq int64 `json:"next_thread_seq,omitempty"`
+
 	Body Body  `json:"body"`
 	Busy *Busy `json:"busy,omitempty"`
 	Job  Job   `json:"job"`
@@ -173,11 +189,23 @@ type Run struct {
 	Risks   []RiskItem     `json:"risks"`
 	NPCs    []NPC          `json:"npcs"`
 	Pending []PendingEvent `json:"pending"`
-	Todos   []Todo         `json:"todos"`
-	Missed  []MissedThing  `json:"missed"`
-	Log     []LogEntry     `json:"log"`
-	RollSeq uint64         `json:"roll_seq"` // number of RNG draws so far; makes the RNG replayable
-	Plugins []string       `json:"plugins"`  // plugins enabled for this run (opt-in per run)
+	// Inbox is the engine's account of what people and offices want (was
+	// Todos; old todos are Channel "paper"): docs/GAME_SCREEN.md §4.1. Public
+	// ids stay "t{index}" (MsgIndex).
+	Inbox   []Message     `json:"inbox"`
+	Missed  []MissedThing `json:"missed"`
+	Log     []LogEntry    `json:"log"`
+	RollSeq uint64        `json:"roll_seq"` // number of RNG draws so far; makes the RNG replayable
+	Plugins []string      `json:"plugins"`  // plugins enabled for this run (opt-in per run)
+	// Heat is calm|storm (§4.6), flipped at dawn. Hidden: never leaves View().
+	Heat string `json:"heat,omitempty"`
+
+	// Content is the message/channel/ladder/archetype template data the
+	// inbox deals from (docs/GAME_SCREEN.md §11). The game layer sets it from
+	// kb before every CatchUp; it is never persisted (content lives in
+	// content/, not in a save file) and never read by anything the player or
+	// a plugin sees.
+	Content *Content `json:"-"`
 }
 
 // LogEntry is a narrated moment. This is what the player reads.
@@ -225,7 +253,39 @@ func NewRun(id string, seed int64, startedAt int64, p Player) *Run {
 			Money:   p.Savings,
 			Metrics: map[string]int{},
 		},
+		Heat: "calm",
 	}
+}
+
+// AskView is a message's Ask, leak-safe: never the Accept/Decline branches
+// themselves (weights, deltas, narration), only what a button needs
+// (docs/GAME_SCREEN.md §13's example: `{"question","work_min","due_at"}`).
+type AskView struct {
+	Question string `json:"question"`
+	WorkMin  int64  `json:"work_min,omitempty"`
+	DueAt    int64  `json:"due_at,omitempty"`
+}
+
+// MessageView is one inbox item, leak-safe. Subject, Text and Ask are blank
+// until the message has been opened at least once (§4.3, §13's "Left out").
+type MessageView struct {
+	ID       string   `json:"id"`
+	Channel  string   `json:"channel"`
+	From     string   `json:"from,omitempty"` // a display name, resolved from the NPC or the label
+	Relation string   `json:"relation,omitempty"`
+	Thread   string   `json:"thread,omitempty"`
+	At       int64    `json:"at"`
+	UntilMin int64    `json:"until_min,omitempty"`
+	Subject  string   `json:"subject,omitempty"`
+	Text     string   `json:"text,omitempty"`
+	Grind    bool     `json:"grind,omitempty"`
+	State    string   `json:"state"`
+	Ask      *AskView `json:"ask,omitempty"`
+	// Ledger is the thread's own history (§7.3's thread card, §13): the last
+	// three other, already-opened messages on the same thread, oldest first.
+	// Computed at view time, not stored: a thread is just every message that
+	// shares a Thread id.
+	Ledger []string `json:"ledger,omitempty"`
 }
 
 // PlayerView is what the player (and plugins) are allowed to see. It
@@ -243,15 +303,64 @@ type PlayerView struct {
 	Entity        Entity         `json:"entity"`
 	Users         int            `json:"users"`
 	KnownNPCs     []NPC          `json:"known_npcs"`
-	Todos         []Todo         `json:"todos"`
+	Inbox         []MessageView  `json:"inbox"`
 	KnownRisks    []string       `json:"known_risks"` // labels of discovered checklist items
 	Log           []LogEntry     `json:"log"`
 	Exit          *Exit          `json:"exit,omitempty"` // set once the run has ended
 }
 
+// threadLedger is a thread card's own history (§7.3): the other, already
+// arrived and opened messages sharing thread, oldest first, at most 3. An
+// unopened message never contributes a line, the same redaction §13's "Left
+// out" applies everywhere else.
+func (r *Run) threadLedger(thread string, excludeIdx int) []string {
+	if thread == "" {
+		return nil
+	}
+	type entry struct {
+		at   int64
+		line string
+	}
+	var entries []entry
+	for i, m := range r.Inbox {
+		if i == excludeIdx || m.Thread != thread || !m.Opened || m.At > r.CurrentMin {
+			continue
+		}
+		label := m.Subject
+		if label == "" {
+			label = FirstHeadline(m.Text)
+		}
+		if label == "" {
+			continue
+		}
+		when := r.Weekday(m.At).String()[:3] + " " + ClockString(m.At)
+		entries = append(entries, entry{m.At, when + " · " + label})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].at < entries[j].at })
+	if len(entries) > 3 {
+		entries = entries[len(entries)-3:]
+	}
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.line
+	}
+	return out
+}
+
+// npcDisplay resolves an NPC id to (name, relation), for a leak-safe view
+// that never hands out the id itself, disposition or source.
+func (r *Run) npcDisplay(id string) (string, string) {
+	if n := r.findNPCByID(id); n != nil {
+		return n.Name, n.Relation
+	}
+	return "", ""
+}
+
 // View projects the run into what the player may see. It is leak-safe: NPC
-// disposition and source, the stored (risk-embedding) todo id, and any log
-// or todo source other than a plugin's own name never leave this method.
+// disposition and source, ids, hidden message fields (source, template,
+// ladder, rung, blocking, stress, ignore window) and any log source other
+// than a plugin's own name never leave this method; an unopened message's
+// subject, text and ask are blanked out too.
 func (r *Run) View() PlayerView {
 	v := PlayerView{
 		RunID:         r.ID,
@@ -266,6 +375,7 @@ func (r *Run) View() PlayerView {
 	for _, n := range r.NPCs {
 		n.Disposition = 0
 		n.Source = ""
+		n.Archetype = ""
 		v.KnownNPCs = append(v.KnownNPCs, n)
 	}
 	for _, e := range r.Log {
@@ -280,13 +390,28 @@ func (r *Run) View() PlayerView {
 		}
 		v.PinnedMetrics[m] = r.World.Metrics[m]
 	}
-	for i, t := range r.Todos {
-		if t.Done || t.Dismissed {
-			continue
+	for i, m := range r.Inbox {
+		if m.At > r.CurrentMin {
+			continue // scheduled but not yet arrived (shouldn't happen; defence in depth)
 		}
-		t.ID = "t" + strconv.Itoa(i)
-		t.Source = playerSource(t.Source)
-		v.Todos = append(v.Todos, t)
+		from, relation := "", ""
+		if m.From != "" {
+			from, relation = r.npcDisplay(m.From)
+		} else {
+			from = m.Sender
+		}
+		mv := MessageView{
+			ID: "t" + strconv.Itoa(i), Channel: m.Channel, From: from, Relation: relation,
+			Thread: m.Thread, At: m.At, UntilMin: m.UntilMin, Grind: m.Grind, State: m.State,
+		}
+		if m.Opened {
+			mv.Subject, mv.Text = m.Subject, m.Text
+			if m.Ask != nil {
+				mv.Ask = &AskView{Question: m.Ask.Question, WorkMin: m.Ask.WorkMin, DueAt: m.DueAt}
+			}
+			mv.Ledger = r.threadLedger(m.Thread, i)
+		}
+		v.Inbox = append(v.Inbox, mv)
 	}
 	for _, ri := range r.Risks {
 		if ri.Discovered {
@@ -315,9 +440,6 @@ func playerSource(s string) string {
 // silently dropped them, and they can only be recovered from raw. A no-op on
 // any run StartDate already dates, which every run NewRun creates does.
 func (r *Run) Migrate(raw []byte) {
-	if r.StartDate != "" {
-		return
-	}
 	var legacy struct {
 		CurrentWatch int `json:"current_watch"`
 		AnchorDay    int `json:"anchor_day"`
@@ -325,9 +447,52 @@ func (r *Run) Migrate(raw []byte) {
 			DueDay   int `json:"due_day"`
 			DueWatch int `json:"due_watch"`
 		} `json:"pending"`
+		Todos []struct {
+			Day       int    `json:"day"`
+			Text      string `json:"text"`
+			Source    string `json:"source"`
+			Done      bool   `json:"done"`
+			Dismissed bool   `json:"dismissed"`
+		} `json:"todos"`
 	}
 	_ = json.Unmarshal(raw, &legacy)
+
+	// Old todos become paper messages (§10); a closed one keeps its closed
+	// state instead of coming back as an open paper. Independent of the
+	// watch-era guard below: a run saved by milestone 1 already has
+	// StartDate (the minute clock existed then too) but still has a `todos`
+	// array, since Inbox didn't exist yet. Gating this on StartDate skipped
+	// the conversion for exactly those runs and lost every open todo on load
+	// (finding, milestone 2 review); len(r.Inbox)==0 keeps it a no-op on any
+	// run that already has messages of its own.
+	if len(legacy.Todos) > 0 && len(r.Inbox) == 0 {
+		for _, t := range legacy.Todos {
+			state := MsgUnread
+			switch {
+			case t.Done:
+				state = MsgAnswered
+			case t.Dismissed:
+				state = MsgLetGo
+			}
+			r.Inbox = append(r.Inbox, Message{Channel: "paper", Text: t.Text, Source: t.Source,
+				At: int64(t.Day) * 1440, State: state, Opened: true, IgnoreAfterMin: DefaultTuning.PaperIgnoreAfterMin})
+		}
+	}
+
+	// LastDawnDay is new; an older save unmarshals it as 0. Left alone, the
+	// first direct clock jump (a talk, a check) after this upgrade would
+	// replay every dawn from day 1 to today at once — every one of those
+	// days already had its dawn the ordinary way, so there is nothing to
+	// replay (finding, milestone 2 review).
+	if r.LastDawnDay == 0 && r.CurrentDay > 0 {
+		r.LastDawnDay = r.CurrentDay
+	}
+
+	if r.StartDate != "" {
+		return
+	}
 	r.StartDate = dateOfMs(r.StartedAt)
+	r.Heat = "calm"
 	// One tick short of the boundary the old watch count implies: landing
 	// exactly on it (current_watch 3, the last watch before dawn) would put
 	// CurrentMin exactly on the next day's dawn minute, and the catch-up

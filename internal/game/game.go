@@ -42,6 +42,30 @@ type Service struct {
 	// seconds after it is an away tick; after a restart the map is empty, so
 	// every tick is away until the next poll, exactly as specified.
 	seen map[string]int64
+
+	// content is the inbox's channel/message/ladder/archetype data (§11),
+	// built once from KB and handed to every Run before it ticks; the engine
+	// itself never reads content/ (CLAUDE.md rule 8).
+	contentOnce sync.Once
+	content     *engine.Content
+}
+
+// inboxContent is Run.Content for every loaded run: built once from KB (it
+// never changes at runtime) and shared, not recomputed per request.
+func (s *Service) inboxContent() *engine.Content {
+	s.contentOnce.Do(func() { s.content = s.KB.InboxContent() })
+	return s.content
+}
+
+// loadRun is Store.GetRun plus wiring the run for content-driven ticking
+// (Run.Content is never persisted: docs/GAME_SCREEN.md §11).
+func (s *Service) loadRun(ctx context.Context, runID string) (*store.RunRecord, error) {
+	rec, err := s.Store.GetRun(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	rec.Run.Content = s.inboxContent()
+	return rec, nil
 }
 
 // Acting is a move under way: recorded when Act starts, cleared when it
@@ -205,9 +229,9 @@ type TurnResult struct {
 // mutated outside the service lock (docs/GAME_SCREEN.md §3.1) — then blocks
 // until the move lands, since the classic template renders the result
 // synchronously rather than polling. giveMin <= 0 means "as long as it takes".
-func (s *Service) Turn(ctx context.Context, p *store.Player, cfg llm.Config, rec *store.RunRecord, action string, giveMin int64) (*TurnResult, error) {
+func (s *Service) Turn(ctx context.Context, p *store.Player, cfg llm.Config, rec *store.RunRecord, action, about string, giveMin int64) (*TurnResult, error) {
 	runID := rec.Run.ID
-	if _, err := s.Act(ctx, p, cfg, runID, action, "", giveMin); err != nil {
+	if _, err := s.Act(ctx, p, cfg, runID, action, about, giveMin); err != nil {
 		return nil, err
 	}
 	for {
@@ -224,7 +248,7 @@ func (s *Service) Turn(ctx context.Context, p *store.Player, cfg llm.Config, rec
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	fresh, err := s.Store.GetRun(ctx, runID)
+	fresh, err := s.loadRun(ctx, runID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStore, err)
 	}
@@ -359,7 +383,7 @@ func (s *Service) withLock(ctx context.Context, runID string, fn func(rec *store
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureMaps()
-	rec, err := s.Store.GetRun(ctx, runID)
+	rec, err := s.loadRun(ctx, runID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStore, err)
 	}
@@ -380,7 +404,7 @@ func (s *Service) State(ctx context.Context, runID string) (*store.RunRecord, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureMaps()
-	rec, err := s.Store.GetRun(ctx, runID)
+	rec, err := s.loadRun(ctx, runID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStore, err)
 	}
@@ -407,7 +431,7 @@ func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runI
 
 	s.mu.Lock()
 	s.ensureMaps()
-	rec, err := s.Store.GetRun(ctx, runID)
+	rec, err := s.loadRun(ctx, runID)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: %v", ErrStore, err)
@@ -435,12 +459,39 @@ func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runI
 	}
 	aboutText := ""
 	if about != "" {
-		idx, ok := engine.TodoIndex(about)
-		if !ok || idx < 0 || idx >= len(run.Todos) || run.Todos[idx].Done || run.Todos[idx].Dismissed {
+		idx, ok := engine.MsgIndex(about)
+		if !ok || idx < 0 || idx >= len(run.Inbox) {
 			s.mu.Unlock()
 			return nil, errors.New("that paper is not open")
 		}
-		aboutText = run.Todos[idx].Text
+		m := run.Inbox[idx]
+		if m.State != engine.MsgUnread && m.State != engine.MsgRead {
+			s.mu.Unlock()
+			return nil, errors.New("that paper is not open")
+		}
+		if m.State == engine.MsgUnread {
+			// Reply… on a message the founder never actually opened must
+			// still pay that app's own check: the open cost, its reminders
+			// and its stress, exactly as tapping "open" first would
+			// (finding, milestone 2 review) — the classic view offers
+			// Reply… straight off an unread item.
+			if _, err := run.Open(now, m.Channel); err != nil {
+				s.mu.Unlock()
+				return nil, mapBodyErr(err)
+			}
+			now = run.CurrentMin
+		}
+		aboutText = m.Text
+		if aboutText == "" {
+			aboutText = m.Subject
+		}
+		if aboutText == "" && m.Ask != nil {
+			// A question-only ask (no subject or text, e.g. the flatmate's
+			// "₹1800 by Sat?") would otherwise leave TAKING UP blank, so the
+			// narrator has no idea which thread this reply is about
+			// (finding, milestone 2 review).
+			aboutText = m.Ask.Question
+		}
 	}
 
 	var since []engine.LogEntry
@@ -505,7 +556,7 @@ func (s *Service) resolveAct(ctx context.Context, p *store.Player, cfg llm.Confi
 		}
 		return
 	}
-	rec, gerr := s.Store.GetRun(ctx, runID)
+	rec, gerr := s.loadRun(ctx, runID)
 	if gerr != nil {
 		a.Err = gerr.Error()
 		return
@@ -514,10 +565,23 @@ func (s *Service) resolveAct(ctx context.Context, p *store.Player, cfg llm.Confi
 	prop.Action = in.Action
 	prop.About = in.About // resolved paper text, not its id
 	prop.M, prop.S, prop.GiveMin, prop.StartMin = in.Move.M, in.Move.S, in.Move.GiveMin, in.Move.StartMin
-	res := run.Apply(prop, engine.Source{Kind: "llm"})
+	prop.AboutIdx = -1
+	aboutIdx, aboutOK := -1, false
 	if about != "" {
-		if idx, ok := engine.TodoIndex(about); ok {
-			_ = run.CloseTodo(idx) // already closed via todo_close is fine
+		if idx, ok := engine.MsgIndex(about); ok && idx < len(run.Inbox) {
+			aboutIdx, aboutOK = idx, true
+			prop.AboutIdx = idx
+		}
+	}
+	res := run.Apply(prop, engine.Source{Kind: "llm"})
+	if aboutOK {
+		// A reply to an ask (Settle, above, may have just closed it) resets
+		// the ignore clock rather than auto-closing (§4.4: "the ask stays
+		// open"); a plain paper taken up closes the way it always has.
+		if run.Inbox[aboutIdx].Ask != nil {
+			run.TouchMessage(aboutIdx)
+		} else {
+			_ = run.CloseMessage(aboutIdx) // already closed via todo_close is fine
 		}
 	}
 	if len(res.Rejected) > 0 {
@@ -588,7 +652,7 @@ func (s *Service) LetGo(ctx context.Context, runID, id string) (*store.RunRecord
 		if rec.Run.Status != "active" {
 			return ErrEnded
 		}
-		idx, ok := engine.TodoIndex(id)
+		idx, ok := engine.MsgIndex(id)
 		if !ok {
 			return ErrNoSuchPaper
 		}
@@ -599,6 +663,60 @@ func (s *Service) LetGo(ctx context.Context, runID, id string) (*store.RunRecord
 			return ErrNoSuchPaper
 		}
 		return nil
+	})
+}
+
+// Open is the player checking an app (§3.3, §7.3): a check, at its channel's
+// own cost, no model call, allowed even mid-move. It marks every arrived
+// message in that channel read — the redaction in engine.Run.View() lifts
+// once a message has been opened — and rolls the doomscroll check on a feed
+// channel.
+func (s *Service) Open(ctx context.Context, runID, channel string) (*store.RunRecord, error) {
+	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		if rec.Run.Status != "active" {
+			return ErrEnded
+		}
+		if rec.Run.PausedAtMs != 0 {
+			return ErrPaused
+		}
+		_, err := rec.Run.Open(rec.Run.CurrentMin, channel)
+		return mapBodyErr(err)
+	})
+}
+
+// Answer is Accept or Decline on inbox message id (§4.4): a tap or the ask's
+// own talk time, no model call, rolled and applied at once. Allowed even
+// mid-move (§3.4), the same as LetGo and Coffee.
+func (s *Service) Answer(ctx context.Context, runID, id, choice string) (*store.RunRecord, error) {
+	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		if rec.Run.Status != "active" {
+			return ErrEnded
+		}
+		if rec.Run.PausedAtMs != 0 {
+			return ErrPaused
+		}
+		idx, ok := engine.MsgIndex(id)
+		if !ok {
+			return ErrNoSuchPaper
+		}
+		if a, ok := s.acting[runID]; ok && a.Err == "" && a.About == id {
+			return ErrPaperAttached
+		}
+		_, err := rec.Run.AnswerAsk(rec.Run.CurrentMin, idx, choice)
+		if err != nil && strings.Contains(err.Error(), "no such message") {
+			return ErrNoSuchPaper
+		}
+		return mapBodyErr(err)
+	})
+}
+
+// Board is the whiteboard (§7.4): the player's own list, kept in
+// store.RunRecord beside plugin state. add/edit/tick/untick/move/remove/wipe
+// write RunRecord.Board only — no time passes, no model is called, and
+// engine.Run is never touched.
+func (s *Service) Board(ctx context.Context, runID string, op, id, text, src, to string) (*store.RunRecord, error) {
+	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		return applyBoardOp(rec, op, id, text, src, to)
 	})
 }
 
@@ -809,7 +927,7 @@ func (s *Service) InvokeTool(ctx context.Context, runID, name, tool, input strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureMaps()
-	rec, err := s.Store.GetRun(ctx, runID)
+	rec, err := s.loadRun(ctx, runID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStore, err)
 	}

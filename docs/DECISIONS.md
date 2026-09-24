@@ -81,6 +81,38 @@ Watches and slots are gone (`docs/GAME_SCREEN.md` §14 milestone 1, replacing "F
 
 **Left undone, deliberately:** `Reply…`/apps/asks (`Inbox`, milestone 2 — todos/`Pending`/`Missed` are unchanged); planned blocks (`Run.Plan`/`Block` — nothing needs planning until Work has a phase to plan, milestone 4); the 10-minute refocus surcharge and `Busy.Taken` for interrupting a work session or a deep move (only Coffee and a bank check can interrupt anything yet, and neither is a refocus-charging kind).
 
+## 2026-09-24 — Spend the Day, milestone 2: people who ask
+
+`Run.Todos` is gone; `Run.Inbox []Message` replaces it (`docs/GAME_SCREEN.md` §4.1). Old todos migrate to `Channel:"paper"` messages (`Run.Migrate`). Public ids stay `t{index}` (`engine.MsgIndex`, was `TodoIndex`); `engine.LetGo`/`CloseMessage` replace `LetGo`/`CloseTodo`. A `Message` carries `Ask` (a yes/no question with `Accept`/`Decline` branches) and hidden fields (`Source`, `Template`, `Ladder`, `Rung`, `Blocking`, `Stress`, `IgnoreAfterMin`, `OnExpireBranch`, `Opened`) that never leave `View()`; an unopened message's `Subject`/`Text`/`Ask` are blanked there too (§13's "Left out"). `Run.Heat` (calm/storm) is new and equally hidden.
+
+**Content gets a new shape the engine never embeds: `engine.Content`** (`Channels`, `Archetypes`, `Messages`, `Ladders`, `Lines`), built once by `kb.Base.InboxContent()` from four new content kinds (`channels.jsonl`, `messages.jsonl`, `ladders.jsonl`, `lines.jsonl`) plus `archetypes.jsonl`'s new optional fields (`name`, `active`, `reply_min`, `ladder`). `game.Service` builds it once (`inboxContent`, memoized) and sets it on `Run.Content` (`json:"-"`, never persisted) before every `CatchUp`; a nil `Content` (every milestone-1 test) degrades to "nothing dealt, nothing escalates" rather than failing, which is what let the whole milestone-1 suite pass unchanged.
+
+**Every future arrival — a ladder rung, the day's deal, the model's own `messages`, a reply, a reminder — waits in the one existing `Run.Pending` queue**, now carrying `Msg *Message` (§10). `tick()`'s pending loop either fires the old free-text path (→ `addPaper`) or `arriveMessage`, which is where "missed while away/asleep" is decided.
+
+**A call is missed at once if away or asleep; a walk-in is missed if away, but waits for the wake minute if only asleep** (§4.3's actual asymmetry — easy to read past on a first pass, since most of §4.3 talks about calls and walk-ins together as if they were the same case).
+
+**The day's deal in-place swap to guarantee "at least one call and one walk-in" picks a slot that isn't already a call or a walk-in**, not a fixed last/second-to-last slot: the fixed-slot version (my first draft) could silently clobber a naturally-drawn walk-in while only forcing in a call, and the resulting day would have neither the forced type's partner nor what it just overwrote. Caught by `TestActiveHoursHeatAndCallWalkinPairingOverSeededDays`.
+
+**Reply… is the existing `act`/`Turn`/`Act` path with `about` set** — no new engine method. `Proposal` gains `Messages []MessageProposal`, `Settle string` (simplified from the doc's `settle:{id,as}` to just the branch: a Reply is always about the one message it opened from, so `id` was redundant) and `Remind *RemindProposal`, plus `AboutIdx int` (`json:"-"`, the game layer's resolved index, mirroring how `M`/`S`/`GiveMin` already cross that boundary). Settling or not is entirely the model's call; replying with no settle only resets the message's own ignore clock (`Run.TouchMessage`), never a stated deadline.
+
+**The model's own `messages` are gated exactly three ways** (§4.4): the sender must be an NPC already known or introduced in the same proposal (`Proposal.NPCs` is applied first), a `question` needs both branches, and a channel with a `relations` list must include the sender's relation. Arrival is floored at the archetype's `reply_min` low end, never the model's own (possibly too-eager) estimate.
+
+**One family/household/manager archetype each, not a cast**, for milestone 2: `findOrCreateArchNPC` gives a content role exactly one recurring NPC per run. Multiple distinct people per archetype (several vendors under "agency") is milestone 4's problem, once there's a reason (hiring) to need more than one.
+
+**The manager ladder starts from an hourly roll during startup work in office hours, not from a message expiring** — the one ladder whose seed isn't a dealt template. `startManagerLadder` checks both `Inbox` and unfired `Pending` before starting a second thread, the latter added after a seeded test caught the trigger's own delay (15-90 min) spanning more than one hourly check.
+
+**The ledger card is one line (a missed-thing count), not the fuller day-card §6 describes** (hours slept, work by phase, money in/out, who was seen). Phase/vendor state doesn't exist until milestone 4; money in/out and sleep hours are trackable now but weren't worth a new per-day accumulator for a card nothing currently tests. Extending it is cheap once phases land.
+
+**A thread's `ledger` (§13) is computed at view time, not stored**: every other opened message sharing the same `Thread`, oldest-first, capped at 3. No history field to keep in sync, and it's automatically leak-safe (an unopened message contributes nothing) for the same reason the rest of `View()` is.
+
+**Meetings (`Ask.Meet`, the "Go/there" banner, `here` becoming a call or walk-in) are not built.** Nothing in the milestone 2 gate list needs them, and half a mechanism (an ask with a place but no travel/"Go" verb) seemed worse than none; left for whichever later milestone actually wants them.
+
+**The whiteboard is genuinely player-only state**: `store.RunRecord.Board []BoardItem`, written by `game.Service.Board`/`internal/game/board.go`'s pure `applyBoardOp`, never touching `engine.Run` and never read by `Apply`, a hook, or the narrator prompt. The `board` route's "add from inbox item" is `add` with `src` set; if the caller leaves `text` blank the server derives one (`{sender} · {subject}`, plus a due date, only from what that message has already revealed — never more than `GET` would show).
+
+**Salary is a new, still-unwired `Player.MonthlySalary`.** Nothing collects it from the new-run form yet (0 = no salary SMS on the 1st); the field exists so `theFirst` has something to credit once the form does.
+
+**Left undone, deliberately:** meetings (above); the vendor-payment and customer ladders (need `Product`/`Phases` and named users, milestone 4); the content lint (`validate` rejecting "should"/"better"/… in searchable text, milestone 5's own item); doomscroll's flavour lines are wired but `content/common/lines.jsonl` only has one per feed app; `Blocking` is stored on every message but nothing yet reads it (no mechanism depends on a blocking ask being open); the classic view's per-message Reply… form is a single text input with a fixed "Give it" (no length selector), since the milestone brief asked for minimal, not full parity with the async API.
+
 ## Open
 
 - Should plugins' LLM tools be able to inject text into the narrator's context (a "mentor" plugin)? Powerful; blurs "the game never tells you what to do".

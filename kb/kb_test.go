@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ramank775/founder-sim/engine"
@@ -61,6 +62,39 @@ func TestValidateCatchesBadRecords(t *testing.T) {
 	errs := Validate(b)
 	if len(errs) != 6 {
 		t.Fatalf("expected 6 errors, got %d: %v", len(errs), errs)
+	}
+}
+
+// TestValidateRejectsAMessageWhoseRoleArchetypeHasNoInboxFields is the fix
+// for a finding: InboxContent silently skips an archetype with no
+// active/reply_min/ladder/name (a narrator-flavour archetype with nothing
+// for the inbox, by design), so a message template naming it as Role could
+// never resolve to a real sender — it shipped this way once already
+// (agency.checkin_call / agency_pm), calling every day as a person named
+// "agency_pm" with no relation, though the content author's intent was
+// clearly a real sender.
+func TestValidateRejectsAMessageWhoseRoleArchetypeHasNoInboxFields(t *testing.T) {
+	b := &Bundle{Manifest: Manifest{Name: "x", Version: "1", AsOf: "2026-09"}}
+	b.Archetypes = []Archetype{
+		{ID: "flavour_only", Relation: "agency project manager", Sketch: "no inbox fields at all", Provenance: "invented"},
+		{ID: "has_a_ladder", Relation: "parent", Sketch: "does have one", Provenance: "invented", Ladder: "family"},
+	}
+	b.Messages = []MessageTemplate{
+		{ID: "m.broken", Role: "flavour_only", Channel: "call", Weight: 1, Provenance: "invented"},
+		{ID: "m.fine", Role: "has_a_ladder", Channel: "call", Weight: 1, Provenance: "invented"},
+	}
+	errs := Validate(b)
+	found := false
+	for _, e := range errs {
+		if strings.Contains(e.Error(), "m.broken") && strings.Contains(e.Error(), "no inbox fields") {
+			found = true
+		}
+		if strings.Contains(e.Error(), "m.fine") {
+			t.Fatalf("m.fine's archetype has inbox fields and should not be flagged: %v", e)
+		}
+	}
+	if !found {
+		t.Fatalf("expected m.broken flagged for a role archetype with no inbox fields, got: %v", errs)
 	}
 }
 

@@ -3,10 +3,20 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+// fakePeopleLine picks out the first name from the prompt's own PEOPLE
+// section ("- Papa (father, disposition 0.7): ..."), so the fake model's
+// default answer can include a message from a known NPC with a question and
+// both branches (docs/GAME_SCREEN.md §12's "Fake model"), the way a Script'd
+// test answer would have to spell out by hand otherwise. Anchored to the
+// PEOPLE block specifically (not any "- foo (" line anywhere in the prompt,
+// which the WHAT GOES WRONG and other sections also produce).
+var fakePeopleLine = regexp.MustCompile(`(?ms)^PEOPLE\n- ([^(]+) \(`)
 
 // Fake is a deterministic stand-in: it lets the whole loop run with no
 // model at all (FOUNDER_SIM_FAKE_LLM=1) and drives tests. It answers
@@ -61,6 +71,15 @@ func (f *Fake) Complete(ctx context.Context, req Request) (Response, error) {
 			},
 			"todos":   []string{"Follow up on: " + strings.TrimSpace(action)},
 			"pending": []map[string]any{{"in_days": 2, "description": "Someone gets back to you about: " + strings.TrimSpace(action), "probability": 0.7}},
+		}
+		if m := fakePeopleLine.FindStringSubmatch(last); m != nil {
+			name := strings.TrimSpace(m[1])
+			out["messages"] = []map[string]any{{
+				"from": name, "channel": "whatsapp", "in_min": 60,
+				"text": name + " gets back to you.", "question": "Sound good?",
+				"accept":  []map[string]any{{"weight": 1, "narration": "They're glad."}},
+				"decline": []map[string]any{{"weight": 1, "narration": "They shrug it off."}},
+			}}
 		}
 		raw, _ := json.Marshal(out)
 		return Response{Content: string(raw), Model: "fake"}, nil

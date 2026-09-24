@@ -69,6 +69,21 @@ type Tuning struct {
 	RiskWeekHours   float64 // hours/week, for converting a weekly probability to hourly
 	MissedDayHours  float64 // hours/day, for converting the daily resurface probability to hourly
 	MissedAfterDays int     // a missed thing may resurface once it is at least this many days old
+
+	// The inbox (docs/GAME_SCREEN.md §4).
+	DefaultIgnoreAfterMin int64   // a message with no stated due and no template override expires after this long
+	PaperIgnoreAfterMin   int64   // a paper becomes missed after this long unread/unlet-go
+	CallRingSeconds       int64   // real seconds a call rings for, converted to in-game minutes at the run's time scale
+	WalkinRingSeconds     int64   // real seconds a visitor waits
+	CalmToStorm           float64 // heat flip probability at dawn, calm -> storm
+	StormToCalm           float64 // heat flip probability at dawn, storm -> calm
+	ManagerNoticeProb     float64 // per hour of startup work in office hours
+	ManagerDelayLoMin     int64   // delay before the manager's first call after being noticed
+	ManagerDelayHiMin     int64
+	DoomscrollBaseP       float64 // p = base + spread*(1-E/100)
+	DoomscrollSpread      float64
+	DoomscrollMinExtra    int
+	DoomscrollMaxExtra    int
 }
 
 // DefaultTuning is what every run uses. Exported so a test can read the
@@ -133,6 +148,20 @@ var DefaultTuning = Tuning{
 	RiskWeekHours:   168,
 	MissedDayHours:  24,
 	MissedAfterDays: 3,
+
+	DefaultIgnoreAfterMin: 1440,
+	PaperIgnoreAfterMin:   2880,
+	CallRingSeconds:       20,
+	WalkinRingSeconds:     60,
+	CalmToStorm:           0.15,
+	StormToCalm:           0.35,
+	ManagerNoticeProb:     0.05,
+	ManagerDelayLoMin:     15,
+	ManagerDelayHiMin:     90,
+	DoomscrollBaseP:       0.15,
+	DoomscrollSpread:      0.35,
+	DoomscrollMinExtra:    10,
+	DoomscrollMaxExtra:    40,
 }
 
 func clampF(x, lo, hi float64) float64 {

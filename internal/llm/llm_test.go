@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,36 @@ func TestParseProposalRejectsGarbage(t *testing.T) {
 	p, err := ParseProposal(`{"narration":"ok","reasoning":"models add this","minutes":45}`)
 	if err != nil || p.Minutes != 45 {
 		t.Fatalf("unknown fields should be tolerated: %v", err)
+	}
+}
+
+// TestPromptGivesTAndValidRelationVocabulary is the fix for two findings:
+// "remind"'s at_min must be an absolute T, but the prompt gave only the
+// weekday/clock-time derived from it, never T itself; and a model-introduced
+// NPC's "relation" is checked against a fixed vocabulary (from content) that
+// the prompt never showed the model, so most model-introduced people could
+// never actually message the founder.
+func TestPromptGivesTAndValidRelationVocabulary(t *testing.T) {
+	base, err := kb.Load("../../content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &Fake{}
+	n := &Narrator{C: f, KB: base}
+	run := engine.NewRun("t", 1, 0, engine.Player{Idea: "x", Segment: engine.SegmentB2BSaaS})
+	run.Risks = base.RisksFor(run.Player.Segment)
+	run.Content = base.InboxContent()
+	move := run.BeginMove(run.CurrentMin, 0)
+
+	if _, _, err := n.Turn(context.Background(), TurnInput{Run: run, Action: "call the landlord", Move: move}); err != nil {
+		t.Fatal(err)
+	}
+	prompt := f.Calls[0].Messages[1].Content
+	if !strings.Contains(prompt, fmt.Sprintf("T=%d minutes since day 0's 6am", move.StartMin)) {
+		t.Errorf("prompt should print T itself, so a reminder's at_min has something to be computed against; got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "must be exactly one of:") || !strings.Contains(prompt, "parent") || !strings.Contains(prompt, "landlord") {
+		t.Errorf("prompt should give the model the valid relation vocabulary for a new person; got:\n%s", prompt)
 	}
 }
 

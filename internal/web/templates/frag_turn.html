@@ -1,5 +1,4 @@
 <div id="game">
-  {{template "hud" .}}
   <div id="turn-error"></div>
   {{if .ShowBalance}}
   <p class="card">Balance: <b>{{rupees .Balance}}</b></p>
@@ -24,18 +23,104 @@
     {{end}}
   </div>
 
-  {{if .View.Todos}}
+  {{if .Inbox}}
   <div class="card">
-    <div class="small muted">Things that came up</div>
+    <div class="small muted">Inbox</div>
+    {{range .Inbox}}
+    <div style="margin:10px 0">
+      <div class="small"><b>{{.Label}}</b>{{if .Unread}} · {{.Unread}} unread{{end}}
+        <form style="display:inline" hx-post="/run/{{$.Run.ID}}/open" hx-target="#game" hx-swap="outerHTML">
+          <input type="hidden" name="channel" value="{{.Channel}}"><button class="ghost" type="submit">open</button>
+        </form>
+      </div>
+      <ul class="todos">
+      {{range .Items}}
+        <li>
+        {{if or (eq .Channel "call") (eq .Channel "walkin")}}
+          {{.From}}{{if .Relation}} ({{.Relation}}){{end}} {{if eq .Channel "call"}}calling{{else}}at the door{{end}}
+          {{if eq .State "missed"}} · missed{{else if eq .State "answered"}} · answered
+          {{else}}
+            <form style="display:inline" hx-post="/run/{{$.Run.ID}}/answer" hx-target="#game" hx-swap="outerHTML">
+              <input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="choice" value="accept">
+              <button class="ghost" type="submit">Answer</button>
+            </form>
+            <form style="display:inline" hx-post="/run/{{$.Run.ID}}/answer" hx-target="#game" hx-swap="outerHTML">
+              <input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="choice" value="decline">
+              <button class="ghost" type="submit">Decline</button>
+            </form>
+          {{end}}
+        {{else}}
+          {{$open := or (eq .State "unread") (eq .State "read")}}
+          {{if eq .State "unread"}}
+            <b>{{if .From}}{{.From}}{{else if eq .Channel "paper"}}a paper{{else}}someone{{end}}</b> — unread
+          {{else}}
+            <b>{{.From}}</b>{{if .Relation}} ({{.Relation}}){{end}}{{if .Subject}} · {{.Subject}}{{end}}
+            {{if eq .State "missed"}} · missed{{end}}{{if eq .State "answered"}} · answered{{end}}{{if eq .State "let_go"}} · let go{{end}}
+            {{if .Text}}<div class="small">{{.Text}}</div>{{end}}
+            {{if and .Ask $open}}
+            <div>
+              <span class="small muted">{{.Ask.Question}}</span>
+              <form style="display:inline" hx-post="/run/{{$.Run.ID}}/answer" hx-target="#game" hx-swap="outerHTML">
+                <input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="choice" value="accept">
+                <button class="ghost" type="submit">Accept</button>
+              </form>
+              <form style="display:inline" hx-post="/run/{{$.Run.ID}}/answer" hx-target="#game" hx-swap="outerHTML">
+                <input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="choice" value="decline">
+                <button class="ghost" type="submit">Decline</button>
+              </form>
+            </div>
+            {{end}}
+          {{end}}
+          {{if and .From $open}}
+          <form hx-post="/run/{{$.Run.ID}}/act" hx-target="#game" hx-swap="outerHTML" class="row">
+            <input type="hidden" name="about" value="{{.ID}}">
+            <input type="text" name="action" placeholder="Reply…" required>
+            <button class="ghost" type="submit">Reply…</button>
+          </form>
+          {{end}}
+          {{if and (eq .Channel "paper") $open}}
+          <form style="display:inline" hx-post="/run/{{$.Run.ID}}/todo/{{.ID}}/dismiss" hx-target="#game" hx-swap="outerHTML"><button class="ghost" type="submit">let it go</button></form>
+          {{end}}
+          {{if $open}}
+          <form style="display:inline" hx-post="/run/{{$.Run.ID}}/board" hx-target="#game" hx-swap="outerHTML">
+            <input type="hidden" name="op" value="add"><input type="hidden" name="src" value="{{.ID}}">
+            <button class="ghost" type="submit">add to whiteboard</button>
+          </form>
+          {{end}}
+        {{end}}
+        </li>
+      {{end}}
+      </ul>
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+
+  <div class="card">
+    <div class="small muted">Whiteboard</div>
+    {{if .Board}}
     <ul class="todos">
-    {{range .View.Todos}}
-      <li>{{.Text}}
-        <form hx-post="/run/{{$.Run.ID}}/todo/{{.ID}}/dismiss" hx-target="#game" hx-swap="outerHTML"><button class="ghost" type="submit">let it go</button></form>
+    {{range .Board}}
+      <li>
+        <form style="display:inline" hx-post="/run/{{$.Run.ID}}/board" hx-target="#game" hx-swap="outerHTML">
+          <input type="hidden" name="op" value="{{if .Done}}untick{{else}}tick{{end}}"><input type="hidden" name="id" value="{{.ID}}">
+          <button class="ghost" type="submit">{{if .Done}}&#9745;{{else}}&#9744;{{end}}</button>
+        </form>
+        {{if .Done}}<s>{{.Text}}</s>{{else}}{{.Text}}{{end}}
+        <form style="display:inline" hx-post="/run/{{$.Run.ID}}/board" hx-target="#game" hx-swap="outerHTML">
+          <input type="hidden" name="op" value="remove"><input type="hidden" name="id" value="{{.ID}}">
+          <button class="ghost" type="submit">remove</button>
+        </form>
       </li>
     {{end}}
     </ul>
+    {{end}}
+    <form hx-post="/run/{{.Run.ID}}/board" hx-target="#game" hx-swap="outerHTML" class="row">
+      <input type="hidden" name="op" value="add">
+      <input type="text" name="text" maxlength="140" required>
+      <button class="ghost" type="submit">add</button>
+    </form>
   </div>
-  {{end}}
 
   <p class="pins">Day <b>{{.View.Day}}</b>
     {{if .View.Money}}· money <b>{{rupees (deref .View.Money)}}</b>

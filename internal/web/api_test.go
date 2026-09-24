@@ -149,8 +149,20 @@ func TestAPILeaksNothingHidden(t *testing.T) {
 	run.Pending = append(run.Pending, engine.PendingEvent{ID: "ev-1", DueMin: 5 * 1440,
 		Description: "a hidden future event nobody has seen", Source: "llm", Probability: 1})
 	run.Missed = append(run.Missed, engine.MissedThing{Day: 0, What: "a missed secret thing"})
-	run.Todos = append(run.Todos, engine.Todo{ID: "todo-0-risk-gst-secret-risk", Day: 0,
-		Text: "A paper that came from a risk", Source: "risk:gst-secret-risk"})
+	run.Heat = "storm"
+	// A paper (old-style Todo) that came from a risk.
+	run.Inbox = append(run.Inbox, engine.Message{Channel: "paper", Text: "A paper that came from a risk",
+		Source: "risk:gst-secret-risk", State: engine.MsgUnread})
+	// An unopened ask: its subject, text, ask (question/due) and every
+	// hidden inbox field (ladder, rung, template, blocking, stress,
+	// ignore_after_min) must not leak (§13's "Left out").
+	run.Inbox = append(run.Inbox, engine.Message{Channel: "whatsapp", From: "npc-1",
+		Subject: "hidden subject nobody has read", Text: "hidden text nobody has read",
+		Ask:   &engine.Ask{Question: "hidden question nobody has read?"},
+		DueAt: 5 * 1440, State: engine.MsgUnread,
+		Source: "engine", Template: "hidden.template.id", Ladder: "hidden_ladder", Rung: 1,
+		Blocking: true, Stress: 7, IgnoreAfterMin: 1440,
+	})
 	run.Apply(engine.Proposal{
 		Narration: "You take a quiet action.",
 		Deltas: []engine.Delta{
@@ -189,6 +201,11 @@ func TestAPILeaksNothingHidden(t *testing.T) {
 		// minutes, only their derived bar/band/look/mood/cups.
 		"\"energy\"", "\"caffeine\"", "273.5", "\"debt_min\"", "91.25", "\"awake_min\"", "737",
 		"due_min",
+		// The inbox (§13, §11 milestone 2): hidden fields, and an unopened
+		// message's subject/text/ask/due.
+		"heat", "storm", "hidden subject nobody has read", "hidden text nobody has read",
+		"hidden question nobody has read", "hidden_ladder", "hidden.template.id",
+		"\"rung\"", "\"blocking\"", "\"stress\"", "ignore_after",
 	} {
 		if strings.Contains(raw, needle) {
 			t.Fatalf("leak: response contains %q\n%s", needle, raw)

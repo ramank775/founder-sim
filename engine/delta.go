@@ -46,6 +46,17 @@ type Proposal struct {
 	Pending []PendingProposal `json:"pending,omitempty"`
 	NPCs    []NPCProposal     `json:"npcs,omitempty"`
 
+	// Messages are new arrivals the narrator introduces (docs/GAME_SCREEN.md
+	// §4.4, §12): at most 3, each gated by validateMessage. Settle resolves
+	// the About message's own Accept/Decline branch ("accept"|"decline",
+	// ""=leave it open); simplified from §12's `settle: {id, as}` to just the
+	// branch, since a Reply is always about the one message it was opened
+	// from (a documented choice — see the milestone 2 report). Remind
+	// schedules a reminder only when the founder asked for one.
+	Messages []MessageProposal `json:"messages,omitempty"`
+	Settle   string            `json:"settle,omitempty"`
+	Remind   *RemindProposal   `json:"remind,omitempty"`
+
 	// Action and About are never set from JSON: the game layer fills them in
 	// (the player's words verbatim, and the text of the paper taken up)
 	// before calling Apply, so the model cannot forge them. M, S, GiveMin and
@@ -59,6 +70,9 @@ type Proposal struct {
 	S        float64 `json:"-"`
 	GiveMin  int64   `json:"-"`
 	StartMin int64   `json:"-"`
+	// AboutIdx is About's index into Run.Inbox, likewise filled in by the
+	// game layer (never by the model): what Settle resolves.
+	AboutIdx int `json:"-"`
 }
 
 type Outcome struct {
@@ -81,6 +95,27 @@ type NPCProposal struct {
 	Name        string `json:"name"`
 	Relation    string `json:"relation"`
 	Description string `json:"description"`
+}
+
+// MessageProposal is a new arrival the narrator introduces (docs/GAME_SCREEN.md
+// §4.4, §12): validated against "who can ask" before it is scheduled.
+type MessageProposal struct {
+	From     string    `json:"from"` // an NPC's name: existing, or introduced this same turn via Proposal.NPCs
+	Channel  string    `json:"channel"`
+	InMin    int64     `json:"in_min"` // fresh minutes until it arrives; clamped to the sender's own reply_min floor
+	Subject  string    `json:"subject,omitempty"`
+	Text     string    `json:"text"`
+	Question string    `json:"question,omitempty"`
+	Accept   []Outcome `json:"accept,omitempty"`
+	Decline  []Outcome `json:"decline,omitempty"`
+	WorkMin  int64     `json:"work_min,omitempty"`
+}
+
+// RemindProposal is a reminder the founder asked for in their own words
+// (§12): AtMin is an absolute in-game minute.
+type RemindProposal struct {
+	AtMin int64  `json:"at_min"`
+	Text  string `json:"text"`
 }
 
 // Delta is one typed change. Op decides which fields matter.
@@ -217,7 +252,7 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 		}
 	}
 
-	// Todos: anyone may add player-visible to-dos. Capped per turn.
+	// Todos: anyone may add player-visible papers. Capped per turn.
 	newTodos := 0
 	for i, t := range p.Todos {
 		if i >= 10 {
@@ -228,10 +263,7 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 		if t == "" {
 			continue
 		}
-		r.Todos = append(r.Todos, Todo{
-			ID: fmt.Sprintf("todo-%d-%d-%s", r.CurrentDay, len(r.Todos), src.Kind), Day: r.CurrentDay,
-			Text: t, Source: src.String(),
-		})
+		r.addPaper(t, src.String())
 		newTodos++
 	}
 	if newTodos > 0 {
@@ -271,6 +303,34 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 			Disposition: 0, Source: src.String(),
 		})
 		changes = append(changes, fmt.Sprintf("%s (%s)", name, np.Relation))
+	}
+
+	// Settle and Messages are the narrator's only (§4.4, §12); a plugin
+	// sending either is silently ignored (never spends a person's word).
+	if src.Kind == "llm" {
+		if p.Settle != "" {
+			if p.AboutIdx >= 0 && p.AboutIdx < len(r.Inbox) && r.Inbox[p.AboutIdx].Ask != nil {
+				if _, err := r.SettleAsk(p.AboutIdx, p.Settle); err != nil {
+					res.Rejected = append(res.Rejected, Rejection{"settle", err.Error()})
+				}
+			} else {
+				res.Rejected = append(res.Rejected, Rejection{"settle", "no open ask to settle"})
+			}
+		}
+		for i, mp := range p.Messages {
+			if i >= 3 {
+				res.Rejected = append(res.Rejected, Rejection{"messages", "at most 3 per turn"})
+				break
+			}
+			if err := r.scheduleProposedMessage(mp); err != nil {
+				res.Rejected = append(res.Rejected, Rejection{"messages[" + strconv.Itoa(i) + "]", err.Error()})
+			}
+		}
+		if p.Remind != nil && strings.TrimSpace(p.Remind.Text) != "" && p.Remind.AtMin > r.CurrentMin {
+			r.schedulePendingMessage(p.Remind.AtMin, Message{Channel: "reminder", Text: strings.TrimSpace(p.Remind.Text)})
+		}
+	} else if len(p.Messages) > 0 || p.Settle != "" || p.Remind != nil {
+		res.Rejected = append(res.Rejected, Rejection{"messages", src.String() + " may not send a message"})
 	}
 
 	if src.Kind == "llm" {
@@ -595,64 +655,15 @@ func (r *Run) applyDelta(d Delta, src Source) error {
 		r.Status = "exited"
 		r.Exit = &Exit{Type: d.Text, Day: r.CurrentDay, Money: r.World.Money}
 	case "todo_close":
-		i, ok := TodoIndex(d.Key)
+		i, ok := MsgIndex(d.Key)
 		if !ok {
 			return fmt.Errorf("bad paper id %q", d.Key)
 		}
-		return r.CloseTodo(i)
+		return r.CloseMessage(i)
 	default:
 		return fmt.Errorf("unknown op %q", d.Op)
 	}
 	return nil
-}
-
-// TodoIndex parses a paper's public id ("t{index}") into its index in
-// Run.Todos. The stored Todo.ID (which may embed a risk id) never leaves the
-// engine; t{index} is the only id the player, the API or the LLM ever sees.
-func TodoIndex(publicID string) (int, bool) {
-	if len(publicID) < 2 || publicID[0] != 't' {
-		return 0, false
-	}
-	n, err := strconv.Atoi(publicID[1:])
-	if err != nil || n < 0 {
-		return 0, false
-	}
-	return n, true
-}
-
-// LetGo dismisses the paper at index i: free, and the engine remembers it as
-// a thing that may resurface.
-func (r *Run) LetGo(i int) error {
-	t, err := r.todoAt(i)
-	if err != nil {
-		return err
-	}
-	t.Dismissed = true
-	r.Missed = append(r.Missed, MissedThing{Day: r.CurrentDay, What: t.Text})
-	return nil
-}
-
-// CloseTodo marks the paper at index i dealt with: a move addressed it,
-// either because it was taken up or because the narrator's todo_close op
-// says so.
-func (r *Run) CloseTodo(i int) error {
-	t, err := r.todoAt(i)
-	if err != nil {
-		return err
-	}
-	t.Done = true
-	return nil
-}
-
-func (r *Run) todoAt(i int) (*Todo, error) {
-	if i < 0 || i >= len(r.Todos) {
-		return nil, fmt.Errorf("no such paper")
-	}
-	t := &r.Todos[i]
-	if t.Done || t.Dismissed {
-		return nil, fmt.Errorf("paper already closed")
-	}
-	return t, nil
 }
 
 // Look is the player deliberately looking at their money: a "check", 3
@@ -675,8 +686,7 @@ func (r *Run) Look(t int64) (int64, error) {
 		Headline: headline, Text: "You check the balance: " + headline + ".",
 	})
 	r.pushBusy(3)
-	r.CurrentMin = t + 3
-	r.CurrentDay = int(r.CurrentMin / 1440)
+	r.advanceClock(t, 3)
 	return amt, nil
 }
 
