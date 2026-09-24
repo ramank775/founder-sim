@@ -91,21 +91,28 @@ func apiPost(t *testing.T, c *http.Client, u string, body any) (int, map[string]
 	return resp.StatusCode, v
 }
 
-// ---------- game page and static assets (§11) ----------
+// ---------- the classic view and static assets ----------
 
-func TestGamePageAndVendoredJS(t *testing.T) {
+// TestClassicRunPageServed: on this branch GET /run/{id} serves the classic,
+// server-rendered view (docs/GAME_SCREEN.md §14 milestone 1's UI note) — the
+// new screen (the old Preact board included) is milestone 3's job and stays
+// unrouted until then.
+func TestClassicRunPageServed(t *testing.T) {
 	ts, _ := newTestServer(t)
 	defer ts.Close()
 	c := client(t)
-	apiLogin(t, ts.URL, c, "gamepage@example.com")
+	apiLogin(t, ts.URL, c, "classicpage@example.com")
 	runID := apiStartRun(t, ts.URL, c, "3600000")
 
 	status, body := apiGetRaw(t, c, ts.URL+"/run/"+runID)
 	if status != 200 {
 		t.Fatalf("GET /run/{id}: %d", status)
 	}
-	if !strings.Contains(body, "importmap") || !strings.Contains(body, `data-run="`+runID+`"`) {
-		t.Fatalf("game page missing import map or data-run:\n%s", body)
+	if strings.Contains(body, "importmap") || strings.Contains(body, `data-run="`+runID+`"`) {
+		t.Fatalf("GET /run/{id} served the new (Preact) shell, not the classic view:\n%s", body)
+	}
+	if !strings.Contains(body, `hx-post="/run/`+runID+`/act"`) {
+		t.Fatalf("classic view missing the move form:\n%s", body)
 	}
 
 	resp, err := c.Get(ts.URL + "/static/vendor/preact.module.js")
@@ -139,7 +146,7 @@ func TestAPILeaksNothingHidden(t *testing.T) {
 	run.NPCs = append(run.NPCs, engine.NPC{ID: "npc-1", Name: "Papa", Relation: "father", Disposition: 0.87, Source: "player"})
 	run.Risks = append(run.Risks, engine.RiskItem{ID: "gst-secret-risk", Label: "GST secret label",
 		TriggerProbPerWeek: 1, Discovered: true})
-	run.Pending = append(run.Pending, engine.PendingEvent{ID: "ev-1", DueDay: 5,
+	run.Pending = append(run.Pending, engine.PendingEvent{ID: "ev-1", DueMin: 5 * 1440,
 		Description: "a hidden future event nobody has seen", Source: "llm", Probability: 1})
 	run.Missed = append(run.Missed, engine.MissedThing{Day: 0, What: "a missed secret thing"})
 	run.Todos = append(run.Todos, engine.Todo{ID: "todo-0-risk-gst-secret-risk", Day: 0,
@@ -157,6 +164,14 @@ func TestAPILeaksNothingHidden(t *testing.T) {
 			{Op: "money_add", Amount: -18273},
 		},
 	}, engine.Source{Kind: "llm"})
+	// Body hidden state (§3.6): the API shows only the rounded bar/end-stop,
+	// the screen-reader band, the portrait's look and mood, and cups today —
+	// never energy, caffeine, sleep debt or hours awake themselves. Set
+	// after Apply, which would otherwise spend a little energy itself.
+	run.Body.Energy = 63 // deliberately not a multiple of 5, so it can't be confused with a rounded bar
+	run.Body.Caffeine = 273.5
+	run.Body.DebtMin = 91.25
+	run.Body.AwakeMin = 737
 	if err := g.Store.PutRun(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -170,6 +185,10 @@ func TestAPILeaksNothingHidden(t *testing.T) {
 		"hidden_issue", "a hidden bug nobody should ever see",
 		"a hidden future event nobody has seen", "a missed secret thing",
 		"81727", "\"money\":", "risk:", "\"llm\"", "\"missed\"", "trigger_prob",
+		// Body (§3.6): never the raw energy, caffeine, sleep debt or awake
+		// minutes, only their derived bar/band/look/mood/cups.
+		"\"energy\"", "\"caffeine\"", "273.5", "\"debt_min\"", "91.25", "\"awake_min\"", "737",
+		"due_min",
 	} {
 		if strings.Contains(raw, needle) {
 			t.Fatalf("leak: response contains %q\n%s", needle, raw)
@@ -251,8 +270,8 @@ func TestClassicTurnRefusesWhileAsyncActInFlight(t *testing.T) {
 	if moves != 1 {
 		t.Fatalf("expected exactly one landed move, got %d: %+v", moves, rec.Run.Log)
 	}
-	if rec.Run.SlotsLeft != 3 {
-		t.Fatalf("slots left = %d, want 3 (one watch spent, not two)", rec.Run.SlotsLeft)
+	if rec.Run.Busy == nil {
+		t.Fatal("the one landed move should still be occupying the founder")
 	}
 }
 
@@ -275,8 +294,8 @@ func TestClassicTurnRefusesWhilePaused(t *testing.T) {
 		t.Fatalf("classic act while paused: expected 400, got %d\n%s", code, body)
 	}
 
-	if status, state := apiGet(t, c, ts.URL+"/api/run/"+runID); status != 200 || state["next_free_watch"] != float64(0) {
-		t.Fatalf("a watch was spent by the refused classic act: %v", state)
+	if status, state := apiGet(t, c, ts.URL+"/api/run/"+runID); status != 200 || state["busy"] != nil {
+		t.Fatalf("the refused classic act left the founder busy: %v", state)
 	}
 }
 
@@ -314,24 +333,27 @@ func TestKnownRisksAbsentBeforeExitPresentAfter(t *testing.T) {
 	}
 }
 
-// ---------- act loop: 202 -> acting -> landed beat with headline; 409 on repeat (§10) ----------
+// ---------- act loop: 202 -> busy (thinking) -> landed beat with headline; 409 while busy (§13) ----------
 
-func TestAPIActLandsAndRefusesSecondInSameWatch(t *testing.T) {
+func TestAPIActLandsAndRefusesSecondWhileBusy(t *testing.T) {
 	ts, _ := newTestServer(t)
 	defer ts.Close()
 	c := client(t)
 	apiLogin(t, ts.URL, c, "actloop@example.com")
-	runID := apiStartRun(t, ts.URL, c, "3600000") // 1h/day -> a 15-real-minute watch; plenty of margin
+	runID := apiStartRun(t, ts.URL, c, "3600000")
 
 	status, body := apiPost(t, c, ts.URL+"/api/run/"+runID+"/act", map[string]any{"text": "Call a supplier about pricing"})
 	if status != http.StatusAccepted {
 		t.Fatalf("act: expected 202, got %d: %v", status, body)
 	}
-	acting, _ := body["acting"].(map[string]any)
-	if acting == nil || acting["text"] != "Call a supplier about pricing" || acting["error"] != "" {
-		t.Fatalf("202 body missing acting: %v", body)
+	busy, _ := body["busy"].(map[string]any)
+	if busy == nil || busy["text"] != "Call a supplier about pricing" || busy["error"] != "" {
+		t.Fatalf("202 body missing busy: %v", body)
 	}
 
+	// "busy" while the model is still thinking has no until_min; it gains
+	// one only once the move lands (§13's shape: a thinking game.Acting vs a
+	// landed engine.Busy).
 	var final map[string]any
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -339,9 +361,11 @@ func TestAPIActLandsAndRefusesSecondInSameWatch(t *testing.T) {
 		if st != 200 {
 			t.Fatalf("GET: %d", st)
 		}
-		if b["acting"] == nil {
-			final = b
-			break
+		if landed, ok := b["busy"].(map[string]any); ok {
+			if _, hasUntil := landed["until_min"]; hasUntil {
+				final = b
+				break
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -366,10 +390,10 @@ func TestAPIActLandsAndRefusesSecondInSameWatch(t *testing.T) {
 		t.Fatalf("landed beat kind = %v, want move", last["kind"])
 	}
 
-	// A second act in the same watch is refused.
+	// A second act while still occupied by the first is refused.
 	status2, body2 := apiPost(t, c, ts.URL+"/api/run/"+runID+"/act", map[string]any{"text": "Do something else"})
 	if status2 != http.StatusConflict {
-		t.Fatalf("second act in same watch: expected 409, got %d: %v", status2, body2)
+		t.Fatalf("second act while busy: expected 409, got %d: %v", status2, body2)
 	}
 }
 
@@ -454,5 +478,89 @@ func TestBalanceAndTodoRefuseAfterExit(t *testing.T) {
 	afterBeats := afterBody["beats"].([]any)
 	if len(afterBeats) != len(beforeBeats) {
 		t.Fatalf("a refused call on an ended run still changed the beats: before=%d after=%d", len(beforeBeats), len(afterBeats))
+	}
+}
+
+// ---------- body/job/clock shape and the work/coffee/sleep/wake routes (§13) ----------
+
+func TestAPIBodyJobAndClockShape(t *testing.T) {
+	ts, _ := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "bodyshape@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	status, state := apiGet(t, c, ts.URL+"/api/run/"+runID)
+	if status != 200 {
+		t.Fatalf("GET: %d", status)
+	}
+	body, _ := state["body"].(map[string]any)
+	if body == nil {
+		t.Fatalf("no body in state: %v", state)
+	}
+	if bar, _ := body["bar"].(float64); bar != 80 {
+		t.Fatalf("bar = %v, want 80 (a fresh run starts at E 80)", body["bar"])
+	}
+	if stop, _ := body["stop"].(float64); stop != 100 {
+		t.Fatalf("stop = %v, want 100", body["stop"])
+	}
+	if body["look"] != "fresh" {
+		t.Fatalf("look = %v, want fresh", body["look"])
+	}
+	job, _ := state["job"].(map[string]any)
+	if job == nil || job["status"] != "employed" {
+		t.Fatalf("job = %v, want status employed", job)
+	}
+	clock, _ := state["clock"].(map[string]any)
+	if clock == nil || clock["minute"] == nil || clock["date"] == nil {
+		t.Fatalf("clock missing minute/date: %v", clock)
+	}
+}
+
+func TestAPIWorkCoffeeSleepWake(t *testing.T) {
+	ts, _ := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "worksleep@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/work", map[string]any{"minutes": 60})
+	if status != 200 {
+		t.Fatalf("work: %d %v", status, state)
+	}
+	busy, _ := state["busy"].(map[string]any)
+	if busy == nil || busy["kind"] != "work" {
+		t.Fatalf("expected a work session to occupy the founder: %v", state["busy"])
+	}
+
+	// Coffee is allowed mid-work (§3.5); a second work session is not (§3.4).
+	if status, _ := apiPost(t, c, ts.URL+"/api/run/"+runID+"/coffee", map[string]any{}); status != 200 {
+		t.Fatalf("coffee while busy: %d", status)
+	}
+	if status, _ := apiPost(t, c, ts.URL+"/api/run/"+runID+"/work", map[string]any{"minutes": 60}); status != http.StatusConflict {
+		t.Fatalf("second work session: expected 409, got %d", status)
+	}
+	if status, _ := apiPost(t, c, ts.URL+"/api/run/"+runID+"/sleep", map[string]any{"until_min": 99999}); status != http.StatusConflict {
+		t.Fatalf("sleep while busy: expected 409, got %d", status)
+	}
+
+	// Get up with nothing to wake from is a plain 400, not a 409.
+	if status, _ := apiPost(t, c, ts.URL+"/api/run/"+runID+"/wake", map[string]any{}); status != http.StatusBadRequest {
+		t.Fatalf("get up while not asleep: expected 400, got %d", status)
+	}
+
+	// A fresh, unoccupied run can sleep; asleep_until is an in-game minute
+	// (like busy.until_min), directly comparable to clock.minute, not ms.
+	runID2 := apiStartRun(t, ts.URL, c, "3600000")
+	_, before := apiGet(t, c, ts.URL+"/api/run/"+runID2)
+	minute, _ := before["clock"].(map[string]any)["minute"].(float64)
+	status, state = apiPost(t, c, ts.URL+"/api/run/"+runID2+"/sleep", map[string]any{"until_min": int64(minute) + 480})
+	if status != 200 {
+		t.Fatalf("sleep: %d %v", status, state)
+	}
+	body, _ := state["body"].(map[string]any)
+	asleepUntil, ok := body["asleep_until"].(float64)
+	if !ok || asleepUntil != minute+480 {
+		t.Fatalf("asleep_until = %v, want %v (an in-game minute)", body["asleep_until"], minute+480)
 	}
 }

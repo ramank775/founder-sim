@@ -27,7 +27,7 @@ func fakeOllama(t *testing.T, hits *int) *httptest.Server {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		last := req.Messages[len(req.Messages)-1].Content
-		content := `{"narration":"Narrated on your own GPU.","slot_cost":1}`
+		content := `{"narration":"Narrated on your own GPU.","kind":"move","minutes":30}`
 		if strings.Contains(last, `"segment"`) {
 			content = `{"segment":"b2c"}`
 		}
@@ -119,8 +119,8 @@ func TestTurnThroughBridgeToLocalModel(t *testing.T) {
 	}
 
 	// Revoke the token: the bridge's next poll is rejected and turns fail
-	// cleanly. Move into a later watch first so the failure is the bridge
-	// being gone, not the previous action's watch still being spent.
+	// cleanly. Move well past the previous move's busy window first, so the
+	// failure is the bridge being gone, not the founder still occupied.
 	g.Now = func() int64 { return 1_000_000 + 1_000_000 }
 	post(t, c, ts.URL+"/settings/bridge-token", url.Values{"revoke": {"1"}}, false)
 	srv.Hub.StaleAfter = time.Millisecond

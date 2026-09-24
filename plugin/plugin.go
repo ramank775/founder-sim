@@ -88,7 +88,7 @@ type DayPayload struct {
 type TurnPayload struct {
 	Action    string `json:"action"`    // what the player typed
 	Narration string `json:"narration"` // what they were told
-	SlotCost  int    `json:"slot_cost"`
+	Minutes   int64  `json:"minutes"`
 }
 
 type EventPayload struct {

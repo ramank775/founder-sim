@@ -51,8 +51,8 @@ func TestParseProposalRejectsGarbage(t *testing.T) {
 	if _, err := ParseProposal(`{"todos":["x"]}`); err == nil {
 		t.Fatal("proposal without narration or outcomes should fail")
 	}
-	p, err := ParseProposal(`{"narration":"ok","reasoning":"models add this","slot_cost":2}`)
-	if err != nil || p.SlotCost != 2 {
+	p, err := ParseProposal(`{"narration":"ok","reasoning":"models add this","minutes":45}`)
+	if err != nil || p.Minutes != 45 {
 		t.Fatalf("unknown fields should be tolerated: %v", err)
 	}
 }
@@ -62,12 +62,13 @@ func TestTurnRetriesOnceThenApplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &Fake{Script: []string{"this is not json", `{"narration":"Second try.","slot_cost":9,"deltas":[{"op":"money_add","amount":-1000}]}`}}
+	f := &Fake{Script: []string{"this is not json", `{"narration":"Second try.","minutes":90,"deltas":[{"op":"money_add","amount":-1000}]}`}}
 	n := &Narrator{C: f, KB: base}
 	run := engine.NewRun("t", 1, 0, engine.Player{Idea: "x", Savings: 5000, Segment: engine.SegmentB2BSaaS})
 	run.Risks = base.RisksFor(run.Player.Segment)
+	move := run.BeginMove(run.CurrentMin, 0)
 
-	p, _, err := n.Turn(context.Background(), TurnInput{Run: run, Action: "email three agencies for quotes"})
+	p, _, err := n.Turn(context.Background(), TurnInput{Run: run, Action: "email three agencies for quotes", Move: move})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,14 +80,35 @@ func TestTurnRetriesOnceThenApplies(t *testing.T) {
 	}
 	// Prompt carries the hidden checklist and facts, and the action.
 	prompt := f.Calls[0].Messages[1].Content
-	for _, want := range []string{"HIDDEN CHECKLIST", "pg_needs_company", "imaginary wall", "FACTS", "Founder's action: email three agencies"} {
+	for _, want := range []string{"TIME:", "BODY:", "HIDDEN CHECKLIST", "pg_needs_company", "imaginary wall", "FACTS", "Founder's action: email three agencies"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q", want)
 		}
 	}
+	p.M, p.S, p.GiveMin, p.StartMin = move.M, move.S, move.GiveMin, move.StartMin
 	res := run.Apply(p, engine.Source{Kind: "llm"})
-	if res.SlotCost != engine.SlotsPerDay || run.World.Money != 4000 || res.Narration != "Second try." {
+	if res.Minutes != 90 || run.World.Money != 4000 || res.Narration != "Second try." {
 		t.Fatalf("apply result wrong: %+v money=%d", res, run.World.Money)
+	}
+}
+
+// TestFakeEmitsKindAndMinutes: the fake model must speak the current wire
+// shape (kind/minutes), not the retired slot_cost, so tests that drive it
+// exercise the real move-cost path (docs/GAME_SCREEN.md §12, §14).
+func TestFakeEmitsKindAndMinutes(t *testing.T) {
+	f := &Fake{}
+	resp, err := f.Complete(context.Background(), Request{Messages: []Message{
+		{Role: "user", Content: "Founder's action: call a vendor"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ParseProposal(resp.Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Kind != "move" || p.Minutes != 30 {
+		t.Fatalf("fake proposal = %+v, want kind=move minutes=30", p)
 	}
 }
 

@@ -1,0 +1,21 @@
+{{define "hud"}}
+<div class="card hud" id="hud" hx-get="/run/{{.Run.ID}}/hud" hx-trigger="every 5s" hx-swap="outerHTML">
+  <div class="hud-top">
+    <b>Day {{.View.Day}}</b> · {{clock .Run.CurrentMin}}
+    {{if .Run.Busy}}· busy until {{clock .Run.Busy.UntilMin}}
+    {{else if .Run.Body.AsleepUntil}}· asleep until {{clock .Run.Body.AsleepUntil}}{{end}}
+    {{if eq .Run.Status "active"}}
+    {{if .Run.PausedAtMs}}
+    <form hx-post="/run/{{.Run.ID}}/resume" hx-target="#game" hx-swap="outerHTML"><button class="ghost" type="submit">Resume</button></form>
+    {{else}}
+    <form hx-post="/run/{{.Run.ID}}/pause" hx-target="#game" hx-swap="outerHTML"><button class="ghost" type="submit">Pause</button></form>
+    {{end}}
+    {{end}}
+  </div>
+  <div class="bar" role="img" aria-label="energy: {{band .Run.Body.Energy}}">
+    <i style="width:{{round5 .Run.Body.Energy}}%"></i>
+    <i class="endstop" style="left:{{round5 .Run.Cap}}%"></i>
+  </div>
+  {{if .Run.Body.CupsToday}}<span class="small">{{.Run.Body.CupsToday}} cup{{if ne .Run.Body.CupsToday 1}}s{{end}} today</span>{{end}}
+</div>
+{{end}}

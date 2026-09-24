@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -63,12 +64,15 @@ func TestPickHonoursWeights(t *testing.T) {
 	}
 }
 
+// ---------- the minute clock (§3.1) ----------
+
 func TestCatchUpResolvesDaysAndBills(t *testing.T) {
 	r := newTestRun()
 	r.TimeScaleMs = 1000
-	reps := r.CatchUp(r.StartedAt + 30*1000)
-	// Day 0's own watches are now walked too (the world moves within the
-	// day, docs/GAME_SCREEN.md §8), so a 30-day jump touches days 0..30.
+	reps := r.CatchUp(r.StartedAt+30*1000, 0)
+	// Every day the ticks pass through gets a report, even one with nothing
+	// in it, exactly as every watch used to (§8's old finding, still true
+	// tick by tick): a 30-day jump touches days 0..30.
 	if len(reps) != 31 || r.CurrentDay != 30 {
 		t.Fatalf("expected 31 day reports (0..30), got %d (day %d)", len(reps), r.CurrentDay)
 	}
@@ -79,20 +83,20 @@ func TestCatchUpResolvesDaysAndBills(t *testing.T) {
 	if last.Day != 30 || last.Bills != 50_000 {
 		t.Fatalf("day 30 report = %+v", last)
 	}
-	if r.SlotsLeft != SlotsPerDay {
-		t.Fatal("slots not reset")
+	if r.CurrentMin != 60+30*1440 {
+		t.Fatalf("expected T=%d, got %d", 60+30*1440, r.CurrentMin)
 	}
 }
 
 func TestCatchUpIsCapped(t *testing.T) {
 	r := newTestRun()
 	r.TimeScaleMs = 1000
-	r.CatchUp(r.StartedAt + 10_000*1000)
+	r.CatchUp(r.StartedAt+10_000*1000, 0)
 	if r.CurrentDay != MaxCatchUpDays {
-		t.Fatalf("expected cap at %d, got %d", MaxCatchUpDays, r.CurrentDay)
+		t.Fatalf("expected cap at day %d, got %d", MaxCatchUpDays, r.CurrentDay)
 	}
 	// After re-anchoring, a second call at the same time adds nothing.
-	if n := len(r.CatchUp(r.StartedAt + 10_000*1000)); n != 0 {
+	if n := len(r.CatchUp(r.StartedAt+10_000*1000, 0)); n != 0 {
 		t.Fatalf("re-anchor failed, resolved %d more days", n)
 	}
 }
@@ -101,12 +105,15 @@ func TestSetTimeScaleDoesNotJumpDay(t *testing.T) {
 	r := newTestRun()
 	r.TimeScaleMs = 1000
 	now := r.StartedAt + 5*1000
-	r.CatchUp(now)
+	r.CatchUp(now, 0)
+	dayBefore := r.DayAt(now)
 	if err := r.SetTimeScale(now, 60_000); err != nil {
 		t.Fatal(err)
 	}
-	if r.DayAt(now+59_000) != 5 || r.DayAt(now+60_000) != 6 {
-		t.Fatalf("time scale change jumped the day: %d / %d", r.DayAt(now+59_000), r.DayAt(now+60_000))
+	next := r.NextDayAtMs(now)
+	if r.DayAt(next-1000) != dayBefore || r.DayAt(next) != dayBefore+1 {
+		t.Fatalf("time scale change jumped the day: day just before dawn=%d, day at dawn=%d (want %d then %d)",
+			r.DayAt(next-1000), r.DayAt(next), dayBefore, dayBefore+1)
 	}
 }
 
@@ -117,7 +124,7 @@ func TestPendingEventsRollAndSurface(t *testing.T) {
 		{InDays: 2, Description: "Customer asks for a GST invoice", Probability: 1},
 		{InDays: 2, Description: "never happens", Probability: 0},
 	}}, Source{Kind: "llm"})
-	reps := r.CatchUp(r.StartedAt + 3*1000)
+	reps := r.CatchUp(r.StartedAt+3*1000, 0)
 	var fired []string
 	for _, rep := range reps {
 		for _, ev := range rep.Fired {
@@ -132,28 +139,23 @@ func TestPendingEventsRollAndSurface(t *testing.T) {
 	}
 }
 
-// ---------- the world moves within the day (docs/GAME_SCREEN.md §8) ----------
-
-func TestPendingEventFiresAtItsWatchNotBefore(t *testing.T) {
+func TestPendingEventFiresAtDueMinNotBefore(t *testing.T) {
 	r := newTestRun()
-	r.TimeScaleMs = 1000 // 1 day = 1000ms, 1 watch = 250ms
+	r.TimeScaleMs = 1000 // 1 day = 1000ms, 15 in-game minutes = 1000/1440*15 ≈ 10.4ms
 	r.Apply(Proposal{Pending: []PendingProposal{
 		{InDays: 5, Description: "the agency calls back", Probability: 1},
 	}}, Source{Kind: "llm"})
-	r.Pending[0].DueWatch = 2 // pin the RNG draw so the test is deterministic
+	r.Pending[0].DueMin = 5*1440 + 300 // pin it to a tick-aligned minute (day 5, 11am)
 
-	r.CatchUp(r.StartedAt + 5*1000 + 250) // day 5, watch 1
-	if r.CurrentDay != 5 || r.CurrentWatch != 1 {
-		t.Fatalf("test setup: expected day 5 watch 1, got day %d watch %d", r.CurrentDay, r.CurrentWatch)
-	}
+	msPerMin := float64(r.TimeScaleMs) / 1440
+	before := r.StartedAt + int64(float64(r.Pending[0].DueMin-60-15)*msPerMin)
+	r.CatchUp(before, 0)
 	if r.Pending[0].Fired {
-		t.Fatal("event due at watch 2 fired early, at watch 1")
+		t.Fatal("event fired before its due minute")
 	}
 
-	reps := r.CatchUp(r.StartedAt + 5*1000 + 500) // day 5, watch 2
-	if r.CurrentWatch != 2 {
-		t.Fatalf("test setup: expected watch 2, got %d", r.CurrentWatch)
-	}
+	at := r.StartedAt + int64(float64(r.Pending[0].DueMin-60)*msPerMin)
+	reps := r.CatchUp(at, 0)
 	var fired bool
 	for _, rep := range reps {
 		for _, ev := range rep.Fired {
@@ -163,60 +165,64 @@ func TestPendingEventFiresAtItsWatchNotBefore(t *testing.T) {
 		}
 	}
 	if !fired {
-		t.Fatal("event due at watch 2 did not fire on entering it")
+		t.Fatal("event did not fire on reaching its due minute")
 	}
 }
 
-// TestDayReportDawnedOnlyOnDayCross: a CatchUp call that only walks a watch
+// TestDayReportDawnedOnlyOnDayCross: a CatchUp call that only walks ticks
 // within the day already current must not report Dawned, or game.catchUp
-// would fan out day_advanced several times a day for the same day (finding).
+// would fan out day_advanced several times a day for the same day (finding,
+// carried over from the watch-based engine).
 func TestDayReportDawnedOnlyOnDayCross(t *testing.T) {
 	r := newTestRun()
-	r.TimeScaleMs = 1000 // 1 watch = 250ms
+	r.TimeScaleMs = 1440 * 100 // 100ms per in-game minute; T advances 1:1 with (now-StartedAt)/100
+	atMinute := func(min int64) int64 { return r.StartedAt + (min-r.AnchorMin)*100 }
 
-	// The very first CatchUp of a new run only enters watch 0 of day 0 (from
-	// CurrentWatch -1): a watch advanced, but no day did.
-	reps := r.CatchUp(r.StartedAt)
-	for _, rep := range reps {
-		if rep.Dawned {
-			t.Fatalf("day 0's own first watch reported Dawned: %+v", rep)
-		}
-	}
-
-	// Walking watch by watch within day 0 must never set Dawned.
-	for w := 1; w <= 3; w++ {
-		reps := r.CatchUp(r.StartedAt + int64(w)*250)
+	// Walking within day 0 (T runs 60..1439 for a fresh run) must never set
+	// Dawned. Checkpoints are multiples of the 15-minute tick (the grid a
+	// run that starts at T=60 actually lands on) so none of them overshoots
+	// into day 1 the way an arbitrary minute could (§3.1's grain).
+	for _, min := range []int64{90, 480, 990, 1425} {
+		reps := r.CatchUp(atMinute(min), 0)
 		for _, rep := range reps {
 			if rep.Dawned {
-				t.Fatalf("watch %d of day 0 reported Dawned: %+v", w, rep)
+				t.Fatalf("T=%d (still day 0) reported Dawned: %+v", min, rep)
 			}
 		}
 	}
 
 	// Crossing into day 1 must set Dawned on day 1's report.
-	reps = r.CatchUp(r.StartedAt + 1000)
+	reps := r.CatchUp(atMinute(1440), 0)
 	if len(reps) != 1 || reps[0].Day != 1 || !reps[0].Dawned {
 		t.Fatalf("expected one Dawned report for day 1, got %+v", reps)
+	}
+
+	// Walking further into day 1 must not set Dawned again.
+	reps = r.CatchUp(atMinute(1500), 0)
+	for _, rep := range reps {
+		if rep.Dawned {
+			t.Fatalf("further into day 1 reported Dawned again: %+v", rep)
+		}
 	}
 }
 
 // TestCatchUpCapAnchorsAtClockNow: the 60-day cap must anchor at clockNow,
 // not raw nowMs, so hitting the cap while paused (e.g. a move that was in
 // flight when the player paused, landing after the pause) does not leave the
-// clock anchored after the pause point (§8, finding).
+// clock anchored after the pause point (§8, finding; still true tick by tick).
 func TestCatchUpCapAnchorsAtClockNow(t *testing.T) {
 	r := newTestRun()
 	r.TimeScaleMs = 1000
-	// Pause 100 days ahead of CurrentDay (0), simulating a run whose clock
-	// froze there while a move stayed in flight.
 	r.PausedAtMs = r.StartedAt + 100*1000
-	// resolveAct's later CatchUp call happens after the model answers, i.e.
-	// at a wall-clock time strictly after the pause point.
 	landedAt := r.PausedAtMs + 5_000
 
-	reps := r.CatchUp(landedAt)
-	if r.CurrentDay != MaxCatchUpDays || r.CurrentWatch != 0 {
-		t.Fatalf("expected the cap at (day %d, watch 0), got (day %d, watch %d)", MaxCatchUpDays, r.CurrentDay, r.CurrentWatch)
+	reps := r.CatchUp(landedAt, 0)
+	// The cap adds exactly MaxCatchUpDays worth of minutes to wherever T was
+	// (60, a fresh run's own start), preserving time-of-day rather than
+	// landing on a day boundary.
+	wantMin := int64(60 + MaxCatchUpDays*1440)
+	if r.CurrentDay != MaxCatchUpDays || r.CurrentMin != wantMin {
+		t.Fatalf("expected the cap at day %d, T=%d; got day %d, T=%d", MaxCatchUpDays, wantMin, r.CurrentDay, r.CurrentMin)
 	}
 	if len(reps) == 0 || reps[len(reps)-1].Day != MaxCatchUpDays {
 		t.Fatalf("expected the last report to be for the cap day, got %+v", reps)
@@ -226,34 +232,30 @@ func TestCatchUpCapAnchorsAtClockNow(t *testing.T) {
 		t.Fatalf("cap beat missing or on the wrong day: %+v", last)
 	}
 
-	// Resume: the day and in-day fraction must be exactly what they were the
-	// instant the cap was hit (still paused, at landedAt).
-	dayBefore, watchBefore := r.DayAt(landedAt), r.WatchAt(landedAt)
+	dayBefore := r.DayAt(landedAt)
 	if err := r.Resume(landedAt + 10_000); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.DayAt(landedAt + 10_000); got != dayBefore {
 		t.Fatalf("resume changed the day: before=%d after=%d", dayBefore, got)
 	}
-	if got := r.WatchAt(landedAt + 10_000); got != watchBefore {
-		t.Fatalf("resume changed the watch: before=%d after=%d", watchBefore, got)
-	}
 }
 
-func TestResolveWatchStampsTheWatchOnLogEntries(t *testing.T) {
+func TestTickStampsAtMinOnLogEntries(t *testing.T) {
 	r := newTestRun()
-	r.TimeScaleMs = 1000
+	r.TimeScaleMs = 1440 * 100 // 100ms per in-game minute
 	r.Apply(Proposal{Pending: []PendingProposal{
 		{InDays: 1, Description: "an event", Probability: 1},
 	}}, Source{Kind: "llm"})
-	r.Pending[0].DueWatch = 3
-	r.CatchUp(r.StartedAt + 2*1000)
+	r.Pending[0].DueMin = 1440 + 60 // day 1, 7am: exactly on a tick
+
+	r.CatchUp(r.StartedAt+(1440+60)*100, 0)
 	found := false
 	for _, e := range r.Log {
 		if e.Text == "an event" {
 			found = true
-			if e.Watch != 3 {
-				t.Fatalf("expected the arrival stamped with watch 3, got %d", e.Watch)
+			if e.AtMin != 1440+60 {
+				t.Fatalf("expected AtMin %d, got %d", 1440+60, e.AtMin)
 			}
 		}
 	}
@@ -262,119 +264,14 @@ func TestResolveWatchStampsTheWatchOnLogEntries(t *testing.T) {
 	}
 }
 
-func TestLLMCannotMintMoney(t *testing.T) {
+func TestDawnResetsCupsAndStress(t *testing.T) {
 	r := newTestRun()
-	res := r.Apply(Proposal{Narration: "A VC wires you money.", Deltas: []Delta{{Op: "money_add", Amount: 10_000_000}}}, Source{Kind: "llm"})
-	if len(res.Rejected) != 1 || r.World.Money != 500_000 {
-		t.Fatalf("mint not rejected: %+v money=%d", res.Rejected, r.World.Money)
-	}
-	res = r.Apply(Proposal{Deltas: []Delta{{Op: "money_add", Amount: -600_000}}}, Source{Kind: "llm"})
-	if len(res.Rejected) != 1 || r.World.Money != 500_000 {
-		t.Fatalf("overspend not rejected: %+v", res.Rejected)
-	}
-}
-
-func TestPluginsCannotTouchCoreState(t *testing.T) {
-	r := newTestRun()
-	src := Source{Kind: "plugin", Name: "notepad"}
-	res := r.Apply(Proposal{
-		SlotCost:  2,
-		Narration: "plugins do not narrate",
-		Deltas: []Delta{
-			{Op: "money_add", Amount: -1},
-			{Op: "users_add", Amount: 5},
-			{Op: "metric_set", Key: "signups", Amount: 3},       // not namespaced
-			{Op: "metric_set", Key: "notepad.notes", Amount: 3}, // ok
-		},
-		Todos:   []string{"Call the CA"},
-		Pending: []PendingProposal{{InDays: 1, Description: "Alarm: follow up with agency", Probability: 1}},
-		NPCs:    []NPCProposal{{Name: "Ravi", Relation: "friend"}},
-	}, src)
-	if r.World.Money != 500_000 || r.World.Users != 0 || r.SlotsLeft != SlotsPerDay {
-		t.Fatal("plugin changed core state")
-	}
-	if len(res.Applied) != 1 || res.Applied[0].Key != "notepad.notes" {
-		t.Fatalf("applied = %+v", res.Applied)
-	}
-	if len(res.Rejected) != 5 { // slot_cost, narration, money, users, metric
-		t.Fatalf("expected 5 rejections, got %d: %+v", len(res.Rejected), res.Rejected)
-	}
-	if len(r.Todos) != 1 || len(r.Pending) != 1 || len(r.NPCs) != 1 {
-		t.Fatal("plugin additions not applied")
-	}
-}
-
-func TestOutcomeChoiceIsSeeded(t *testing.T) {
-	p := Proposal{Outcomes: []Outcome{
-		{Weight: 1, Narration: "agency ghosts you"},
-		{Weight: 1, Narration: "agency delivers", Deltas: []Delta{{Op: "build_phase_add", Amount: 1}}},
-	}}
-	a := newTestRun()
-	b := newTestRun()
-	for i := 0; i < 20; i++ {
-		ra := a.Apply(p, Source{Kind: "llm"})
-		rb := b.Apply(p, Source{Kind: "llm"})
-		if ra.ChosenOutcome != rb.ChosenOutcome {
-			t.Fatalf("turn %d: same seed chose different outcomes", i)
-		}
-		a.SlotsLeft, b.SlotsLeft = SlotsPerDay, SlotsPerDay
-	}
-}
-
-func TestSlotsClampAndDayEnds(t *testing.T) {
-	r := newTestRun()
-	res := r.Apply(Proposal{SlotCost: 99}, Source{Kind: "llm"})
-	if res.SlotCost != SlotsPerDay || !res.DayEnded || r.SlotsLeft != 0 {
-		t.Fatalf("clamp failed: %+v slots=%d", res, r.SlotsLeft)
-	}
-}
-
-func TestViewHidesChecklistUntilDiscovered(t *testing.T) {
-	r := newTestRun()
-	r.Risks = []RiskItem{{ID: "gst", Label: "No GSTIN"}}
-	if len(r.View().KnownRisks) != 0 {
-		t.Fatal("hidden risk leaked")
-	}
-	r.Apply(Proposal{Deltas: []Delta{{Op: "risk_discover", Key: "gst"}}}, Source{Kind: "llm"})
-	if len(r.View().KnownRisks) != 1 {
-		t.Fatal("discovered risk not shown")
-	}
-	if r.View().Money != nil {
-		t.Fatal("money shown without pin")
-	}
-	before := r.SlotsLeft
-	if _, err := r.Look(r.NextFreeWatch()); err != nil {
-		t.Fatal(err)
-	}
-	if r.SlotsLeft != before-1 {
-		t.Fatal("checking balance should cost a slot")
-	}
-}
-
-func TestOnlyFounderEndsRun(t *testing.T) {
-	r := newTestRun()
-	if err := r.PlayerExit("shutdown", "burnt out"); err != nil {
-		t.Fatal(err)
-	}
-	if r.Status != "exited" || r.Exit.Note != "burnt out" {
-		t.Fatal("exit not recorded")
-	}
-	res := r.Apply(Proposal{Narration: "x"}, Source{Kind: "llm"})
-	if len(res.Rejected) == 0 {
-		t.Fatal("exited run accepted a proposal")
-	}
-}
-
-// TestLLMCannotExitTheRun: nothing stops a narrator reply from carrying an
-// exit delta unless applyDelta itself checks the source (finding).
-func TestLLMCannotExitTheRun(t *testing.T) {
-	r := newTestRun()
-	res := r.Apply(Proposal{Narration: "x", Deltas: []Delta{{Op: "exit", Text: "shutdown"}}}, Source{Kind: "llm"})
-	if r.Status == "exited" {
-		t.Fatal("an LLM-sourced exit delta ended the run; only the founder may")
-	}
-	if len(res.Rejected) == 0 {
-		t.Fatal("expected the exit delta to be rejected")
+	r.TimeScaleMs = 1440 * 100
+	r.Body.CupsToday = 3
+	r.Body.StressToday = 5
+	r.CatchUp(r.StartedAt+1440*100, 0) // cross into day 1
+	if r.Body.CupsToday != 0 || r.Body.StressToday != 0 {
+		t.Fatalf("dawn did not reset cups/stress: %+v", r.Body)
 	}
 }
 
@@ -383,33 +280,32 @@ func TestLLMCannotExitTheRun(t *testing.T) {
 func TestPauseFreezesTheClock(t *testing.T) {
 	r := newTestRun()
 	r.TimeScaleMs = 1000
-	now := r.StartedAt + 600 // 0.6 into day 0: watch 2 (Evening)
+	now := r.StartedAt + 600 // 0.6 into day 0
 	if err := r.Pause(now); err != nil {
 		t.Fatal(err)
 	}
-	day, watch := r.DayAt(now), r.WatchAt(now)
-	if watch != 2 {
-		t.Fatalf("test setup: expected watch 2, got %d", watch)
-	}
+	minute := r.MinuteAt(now)
 	later := now + 3*24*60*60*1000 // 3 real days later
-	if r.DayAt(later) != day || r.WatchAt(later) != watch {
-		t.Fatalf("clock moved while paused: day %d (was %d), watch %d (was %d)", r.DayAt(later), day, r.WatchAt(later), watch)
+	if r.MinuteAt(later) != minute {
+		t.Fatalf("clock moved while paused: T=%d (was %d)", r.MinuteAt(later), minute)
 	}
-	// The watches up to the pause point (0, 1, 2 of day 0) resolve once, since
-	// they are at or before the pause, not past it; a second call at an even
-	// later wall-clock time must not push the world any further while paused.
-	r.CatchUp(later)
-	if r.CurrentDay != day || r.CurrentWatch != watch {
-		t.Fatalf("CatchUp moved past the pause point: day %d watch %d (want day %d watch %d)", r.CurrentDay, r.CurrentWatch, day, watch)
+	// CatchUp resolves in whole 15-minute ticks, so a pause instant that
+	// isn't itself tick-aligned is reached by the first tick at or after it,
+	// which can overshoot by up to one tick (§3.1's grain); it must never
+	// overshoot by more than that, and a second call must not move further.
+	r.CatchUp(later, 0)
+	if r.CurrentMin < minute || r.CurrentMin >= minute+DefaultTuning.TickMinutes {
+		t.Fatalf("CatchUp should stop within one tick of the pause point: T=%d (pause at %d)", r.CurrentMin, minute)
 	}
-	if reps := r.CatchUp(later); len(reps) != 0 {
-		t.Fatalf("a second CatchUp resolved %d more reports past the pause point", len(reps))
+	settledAt := r.CurrentMin
+	if reps := r.CatchUp(later, 0); len(reps) != 0 || r.CurrentMin != settledAt {
+		t.Fatalf("a second CatchUp moved further past the pause point: T=%d (was %d), %d reports", r.CurrentMin, settledAt, len(reps))
 	}
 	if err := r.Resume(later); err != nil {
 		t.Fatal(err)
 	}
-	if r.DayAt(later) != day || r.WatchAt(later) != watch {
-		t.Fatalf("resume did not preserve the moment: day %d (was %d), watch %d (was %d)", r.DayAt(later), day, r.WatchAt(later), watch)
+	if r.MinuteAt(later) != minute {
+		t.Fatalf("resume did not preserve the moment: T=%d (was %d)", r.MinuteAt(later), minute)
 	}
 }
 
@@ -440,49 +336,699 @@ func TestPauseResumeErrors(t *testing.T) {
 	}
 }
 
-// ---------- watches ----------
-
-func TestStartWatchGatesRepeats(t *testing.T) {
+// TestThreeDayPauseLeavesBodyAndMinuteUnchanged is the milestone-1 test named
+// in docs/GAME_SCREEN.md §14: pausing must freeze the body along with the
+// clock, not just the day counter.
+func TestThreeDayPauseLeavesBodyAndMinuteUnchanged(t *testing.T) {
 	r := newTestRun()
-	if err := r.StartWatch(0); err != nil {
+	r.TimeScaleMs = 1000
+	r.Body.Energy = 55
+	r.Body.Caffeine = 40
+	before := r.Body
+	minute := r.MinuteAt(r.StartedAt)
+	if err := r.Pause(r.StartedAt); err != nil {
 		t.Fatal(err)
 	}
-	r.Apply(Proposal{SlotCost: 1}, Source{Kind: "llm"}) // spends watch 0
-	if err := r.StartWatch(0); err == nil {
-		t.Fatal("a second move in the same watch should be refused")
+	later := r.StartedAt + 3*24*60*60*1000
+	r.CatchUp(later, 0)
+	if r.Body != before {
+		t.Fatalf("body changed while paused: before=%+v after=%+v", before, r.Body)
+	}
+	if r.MinuteAt(later) != minute {
+		t.Fatalf("T moved while paused: before=%d after=%d", minute, r.MinuteAt(later))
 	}
 }
 
-func TestStartWatchSkipsUnplayedWatches(t *testing.T) {
+// ---------- the body: coffee, sleep, wake, crash (§3.2-§3.5) ----------
+
+// TestCoffeeFalloffAndCaffeine is the milestone-1 test named in §14: "four
+// cups at E 20 give 15, 13.5, 12.15 and 10.93."
+func TestCoffeeFalloffAndCaffeine(t *testing.T) {
 	r := newTestRun()
-	if err := r.StartWatch(2); err != nil { // Evening; Morning and Afternoon go unplayed
+	r.Body.Energy = 20
+	want := []float64{15, 13.5, 12.15, 10.935}
+	for i, w := range want {
+		before := r.Body.Energy
+		beforeMin := r.CurrentMin
+		if _, err := r.Coffee(r.CurrentMin); err != nil {
+			t.Fatalf("cup %d: %v", i, err)
+		}
+		got := r.Body.Energy - before
+		if math.Abs(got-w) > 0.01 {
+			t.Fatalf("cup %d: gained %.4f, want %.4f", i, got, w)
+		}
+		if r.Body.Caffeine != float64(i+1)*100 {
+			t.Fatalf("cup %d: caffeine = %v, want %d", i, r.Body.Caffeine, (i+1)*100)
+		}
+		if r.CurrentMin != beforeMin+10 {
+			t.Fatalf("cup %d: coffee should cost 10 minutes at once", i)
+		}
+	}
+
+	// A cup jumps CurrentMin off the 15-minute grid (docs/DECISIONS.md
+	// 2026-09-24: instant taps jump the clock by their own minutes); CatchUp
+	// must still dawn correctly afterwards rather than never realigning to
+	// the grid again (finding, fixed in CatchUp, not here).
+	r.TimeScaleMs = 1440 * 1000
+	reps := r.CatchUp(r.StartedAt+r.TimeScaleMs, 0)
+	dawned := false
+	for _, rep := range reps {
+		dawned = dawned || rep.Dawned
+	}
+	if !dawned {
+		t.Fatal("the day never dawned after cups: CatchUp is off the 15-minute grid")
+	}
+}
+
+func TestCoffeeCapsAtEndStop(t *testing.T) {
+	r := newTestRun()
+	r.Body.DebtMin = 720 // Cap = max(50, 100-2.5*12) = 70
+	r.Body.Energy = 65
+	if _, err := r.Coffee(r.CurrentMin); err != nil {
 		t.Fatal(err)
 	}
-	if r.SlotsLeft != 2 {
-		t.Fatalf("expected 2 slots left, got %d", r.SlotsLeft)
-	}
-	res := r.Apply(Proposal{SlotCost: 4}, Source{Kind: "llm"})
-	if res.SlotCost != 2 || r.SlotsLeft != 0 {
-		t.Fatalf("a cost of 4 should clamp to 2: %+v slots=%d", res, r.SlotsLeft)
+	if r.Body.Energy != 70 {
+		t.Fatalf("coffee should never lift energy past the end-stop: got %v", r.Body.Energy)
 	}
 }
 
-func TestLookCostsTheWatchAndIsRefusedWhenSpent(t *testing.T) {
+func TestCoffeeRefusedWhileAsleep(t *testing.T) {
 	r := newTestRun()
-	money, err := r.Look(0)
-	if err != nil || money != r.World.Money || r.SlotsLeft != SlotsPerDay-1 {
-		t.Fatalf("look = %d, %v; slots=%d", money, err, r.SlotsLeft)
-	}
-	if _, err := r.Look(0); err == nil {
-		t.Fatal("looking again into an already-spent watch should be refused")
-	}
-	r.SlotsLeft = 0
-	if _, err := r.Look(3); err == nil {
-		t.Fatal("look should be refused with no free watch")
+	r.Body.AsleepUntil = r.CurrentMin + 100
+	if _, err := r.Coffee(r.CurrentMin); err != ErrAsleep {
+		t.Fatalf("expected ErrAsleep, got %v", err)
 	}
 }
 
-// ---------- changes (chips) ----------
+// TestWakeFormula is the milestone-1 test named in §14: "E 40 at 11 pm after
+// 16 h awake, then 8 h asleep: with C 0 the founder wakes at 100, with C 87
+// (a 10 pm cup) at 94."
+func TestWakeFormula(t *testing.T) {
+	sleep8h := func(caffeineAtBed float64) float64 {
+		r := newTestRun()
+		r.Job.Status = "resigned" // isolate the wake formula from office hours
+		r.Body.Energy = 40
+		r.Body.AwakeMin = 16 * 60
+		r.Body.Caffeine = caffeineAtBed
+		t0 := r.CurrentMin
+		r.startSleep(t0, t0+480)
+		for m := t0; m < t0+480; m += 15 {
+			r.tickBody(m+15, 15)
+		}
+		r.wake(t0 + 480)
+		return r.Body.Energy
+	}
+	if got := sleep8h(0); math.Abs(got-100) > 0.5 {
+		t.Fatalf("no cup: wakes at %.2f, want ~100", got)
+	}
+	if got := sleep8h(87); math.Abs(got-94) > 1.5 {
+		t.Fatalf("10pm cup: wakes at %.2f, want ~94", got)
+	}
+}
+
+func TestNapCreditsHalfAwakeMinutes(t *testing.T) {
+	r := newTestRun()
+	r.Body.AwakeMin = 200
+	t0 := r.CurrentMin
+	r.startSleep(t0, t0+60) // a 60-minute nap, below WakeNapMinutes (180)
+	r.wake(t0 + 60)
+	if r.Body.AwakeMin != 200-2*60 {
+		t.Fatalf("nap should credit 2x its length off AwakeMin: got %d", r.Body.AwakeMin)
+	}
+	if r.Body.DebtMin != 0 {
+		t.Fatal("a nap should not touch sleep debt")
+	}
+}
+
+// TestIdleCrashAtZeroEnergy is the milestone-1 test named in §14: "30 idle
+// minutes at E 0 end in a sleep with NoWakeUntil set and the run still
+// active."
+func TestIdleCrashAtZeroEnergy(t *testing.T) {
+	r := newTestRun()
+	r.CurrentMin = 1000 // avoid T=0, which collides with ZeroSince's "unset" sentinel
+	r.Body.Energy = 0
+	for i := 0; i < 2; i++ {
+		r.CurrentMin += 15
+		r.tick(r.CurrentMin, DefaultTuning.TickMinutes, false, &DayReport{Day: r.CurrentDay})
+		if i == 0 && r.Body.AsleepUntil != 0 {
+			t.Fatalf("crashed after only %d idle minutes", (i+1)*15)
+		}
+	}
+	if r.Body.AsleepUntil == 0 {
+		t.Fatal("expected a crash after 30 idle minutes at E 0")
+	}
+	if r.Body.NoWakeUntil != r.CurrentMin+DefaultTuning.CrashNoWakeMin {
+		t.Fatalf("NoWakeUntil = %d, want %d", r.Body.NoWakeUntil, r.CurrentMin+DefaultTuning.CrashNoWakeMin)
+	}
+	if r.Status != "active" {
+		t.Fatal("a crash must not end the run")
+	}
+	if err := r.WakeUp(r.Body.AsleepFrom + 10); err != ErrAsleep {
+		t.Fatalf("waking inside NoWakeUntil should refuse, got %v", err)
+	}
+}
+
+func TestBusyTimeDoesNotCountTowardIdleCrash(t *testing.T) {
+	r := newTestRun()
+	r.CurrentMin = 1000
+	r.Body.Energy = 0
+	r.Busy = &Busy{Kind: "work", StartMin: r.CurrentMin, UntilMin: r.CurrentMin + 1000}
+	for i := 0; i < 6; i++ { // 90 minutes, well past the 30-minute idle threshold
+		r.CurrentMin += 15
+		r.tick(r.CurrentMin, DefaultTuning.TickMinutes, false, &DayReport{Day: r.CurrentDay})
+	}
+	if r.Body.AsleepUntil != 0 {
+		t.Fatal("busy time must not count toward the idle-at-zero crash timer")
+	}
+}
+
+// TestFortyHoursAwakeForcesACrash: the second crash trigger (§3.5).
+func TestFortyHoursAwakeForcesACrash(t *testing.T) {
+	r := newTestRun()
+	r.Body.AwakeMin = 40 * 60
+	r.Busy = &Busy{Kind: "work", StartMin: r.CurrentMin, UntilMin: r.CurrentMin + 10}
+	r.endBusy(r.CurrentMin + 10)
+	if r.Body.AsleepUntil == 0 {
+		t.Fatal("40 hours awake should force a crash once free")
+	}
+}
+
+// TestBedtimeWhileAwayReachesSteadyState is the milestone-1 test named in
+// §14: "Away for 3 days from 7 pm after a 7 am wake: each night runs 11 pm
+// to 7 am, and at 7 am on day 3 E is 100 and DebtMin 0."
+func TestBedtimeWhileAwayReachesSteadyState(t *testing.T) {
+	r := newTestRun()
+	r.Job.Status = "resigned" // office hours are a separate concern (see below)
+	r.TimeScaleMs = 1440 * 1000
+	target := r.StartedAt + 3*1440*1000 // 3 in-game days later, 7am day 3
+	r.CatchUp(target, 0)                // seen=0: always away
+	if math.Abs(r.Body.Energy-100) > 0.5 {
+		t.Fatalf("energy = %v, want ~100", r.Body.Energy)
+	}
+	if r.Body.DebtMin > 0.5 {
+		t.Fatalf("debt = %v, want ~0", r.Body.DebtMin)
+	}
+	if r.CurrentMin != 60+3*1440 {
+		t.Fatalf("T = %d, want %d", r.CurrentMin, 60+3*1440)
+	}
+}
+
+func TestBedtimeNeverFiresWhilePresent(t *testing.T) {
+	r := newTestRun()
+	r.TimeScaleMs = 1440 * 1000
+	now := func() int64 { return r.StartedAt }
+	target := r.StartedAt + 3*1440*1000
+	// seen == target: the player is at the screen for the whole span, so no
+	// tick is ever "away", and the bedtime rule must never fire.
+	r.CatchUp(target, target)
+	_ = now
+	if r.Body.AsleepUntil != 0 {
+		t.Fatal("bedtime-while-away fired while the player was present")
+	}
+}
+
+// ---------- office hours and the body's other factors (§3.3) ----------
+
+func TestOfficeHoursGateByWeekdayAndHours(t *testing.T) {
+	r := newTestRun()
+	// Day 0 (1970-01-01) is a Thursday; office hours are 10:00-19:00. T=0 is
+	// 6am day 0, so noon day 0 is T=360 and 7am day 0 is T=60.
+	if wd := r.Weekday(0); wd.String() != "Thursday" {
+		t.Fatalf("test assumes day 0 is a Thursday, got %s", wd)
+	}
+	weekdayNoon := int64(360)
+	if !r.inOfficeHours(weekdayNoon) {
+		t.Fatal("noon on a weekday should be office hours")
+	}
+	weekdayEarly := int64(60) // 7am
+	if r.inOfficeHours(weekdayEarly) {
+		t.Fatal("7am should be before office hours")
+	}
+	saturdayNoon := weekdayNoon + 2*1440 // Thursday+2 = Saturday
+	if r.inOfficeHours(saturdayNoon) {
+		t.Fatal("noon on a Saturday should not be office hours")
+	}
+	r.Job.Status = "resigned"
+	if r.inOfficeHours(weekdayNoon) {
+		t.Fatal("a resigned founder has no office hours")
+	}
+}
+
+func TestAwakeDrainDoublesInOfficeHours(t *testing.T) {
+	weekdayNoon := int64(360)
+	r := newTestRun()
+	r.Body.Energy = 90
+	r.tickBody(weekdayNoon, 60) // 1 hour, in office hours
+	inOffice := 90 - r.Body.Energy
+
+	r2 := newTestRun()
+	r2.Job.Status = "resigned"
+	r2.Body.Energy = 90
+	r2.tickBody(weekdayNoon, 60)
+	outOfOffice := 90 - r2.Body.Energy
+
+	if math.Abs(inOffice-2*outOfOffice) > 0.001 {
+		t.Fatalf("office hours should double the awake drain: in office %.3f, outside %.3f", inOffice, outOfOffice)
+	}
+}
+
+func TestNightFactorMakesActionsCostMore(t *testing.T) {
+	r := newTestRun()
+	r.Job.Status = "resigned"
+	night := int64(1200) // 2am
+	day := int64(480)    // 2pm
+	_, _, fnNight, _, mNight, _ := r.factors(night, "move")
+	_, _, fnDay, _, mDay, _ := r.factors(day, "move")
+	if fnNight <= fnDay {
+		t.Fatalf("night factor should exceed the day factor: night=%v day=%v", fnNight, fnDay)
+	}
+	if mNight <= mDay {
+		t.Fatalf("M should be higher at night: night=%v day=%v", mNight, mDay)
+	}
+}
+
+func TestOverdraftCreatesSleepDebtAndNeverGoesNegative(t *testing.T) {
+	r := newTestRun()
+	r.Body.Energy = 2
+	r.spendEnergy(10) // 8 unpaid
+	if r.Body.Energy != 0 {
+		t.Fatalf("energy should floor at 0, got %v", r.Body.Energy)
+	}
+	if r.Body.DebtMin != DefaultTuning.OverdraftDebtMult*8 {
+		t.Fatalf("debt = %v, want %v", r.Body.DebtMin, DefaultTuning.OverdraftDebtMult*8)
+	}
+}
+
+func TestCapLowersWithSleepDebt(t *testing.T) {
+	r := newTestRun()
+	if r.Cap() != 100 {
+		t.Fatalf("cap with no debt should be 100, got %v", r.Cap())
+	}
+	r.Body.DebtMin = 1440 // a full day of debt
+	if got := r.Cap(); got != DefaultTuning.CapFloor {
+		t.Fatalf("cap should floor at %v with a full day of debt, got %v", DefaultTuning.CapFloor, got)
+	}
+}
+
+// ---------- moves: minutes, strain, slip (§3.3-§3.4) ----------
+
+// TestMoveCostAtDifferentEnergy is the milestone-1 test named in §14: "A
+// move with fresh 60 and 'Give it 60' takes 60 min either way, but costs 5
+// energy at E 90 and 9.3 at E 20, where the prompt's budget is 42 fresh
+// minutes [at E 20]."
+func TestMoveCostAtDifferentEnergy(t *testing.T) {
+	run := func(energy float64) (minutes int64, cost float64, fresh float64) {
+		r := newTestRun()
+		r.Job.Status = "resigned" // isolate the E/M/S formula from office hours
+		r.Body.Energy = energy
+		ms := r.BeginMove(r.CurrentMin, 60)
+		before := r.Body.Energy
+		res := r.Apply(Proposal{Minutes: 60, M: ms.M, S: ms.S, GiveMin: ms.GiveMin, StartMin: ms.StartMin}, Source{Kind: "llm"})
+		return res.Minutes, before - r.Body.Energy, ms.FreshMinutes()
+	}
+
+	minutes90, cost90, _ := run(90)
+	if minutes90 != 60 {
+		t.Fatalf("at E90: minutes = %d, want 60", minutes90)
+	}
+	if math.Abs(cost90-5) > 0.05 {
+		t.Fatalf("at E90: cost = %v, want 5", cost90)
+	}
+
+	minutes20, cost20, fresh20 := run(20)
+	if minutes20 != 60 {
+		t.Fatalf("at E20: minutes = %d, want 60 (capped by Give it)", minutes20)
+	}
+	if math.Abs(cost20-9.2857) > 0.01 {
+		t.Fatalf("at E20: cost = %v, want ~9.29", cost20)
+	}
+	if math.Abs(fresh20-42) > 0.1 {
+		t.Fatalf("at E20: fresh budget = %v, want 42", fresh20)
+	}
+}
+
+// TestStrainIsClampedAndAddedToCost is the milestone-1 test named in §14:
+// "strain +50 costs 8 more and −50 gives back 4."
+func TestStrainIsClampedAndAddedToCost(t *testing.T) {
+	if got := clampStrain(50); got != DefaultTuning.StrainMax {
+		t.Fatalf("clampStrain(50) = %v, want %v", got, DefaultTuning.StrainMax)
+	}
+	if got := clampStrain(-50); got != DefaultTuning.StrainMin {
+		t.Fatalf("clampStrain(-50) = %v, want %v", got, DefaultTuning.StrainMin)
+	}
+
+	baseline := func(strain float64) float64 {
+		r := newTestRun()
+		r.Job.Status = "resigned"
+		before := r.Body.Energy
+		r.Apply(Proposal{Minutes: 10, Strain: strain, M: 1, S: 1, GiveMin: 0, StartMin: r.CurrentMin}, Source{Kind: "llm"})
+		return before - r.Body.Energy
+	}
+	plain := baseline(0)
+	if got := baseline(50) - plain; math.Abs(got-8) > 0.001 {
+		t.Fatalf("strain +50 (clamped to 8) should cost 8 more, cost %v more", got)
+	}
+	if got := plain - baseline(-50); math.Abs(got-4) > 0.001 {
+		t.Fatalf("strain -50 (clamped to -4) should give back 4, gave back %v", got)
+	}
+}
+
+// TestApplyMoveClampsGiveMinAsLongAsItTakes is the fix for a finding:
+// GiveMin <= 0 ("as long as it takes") must cap at AsLongAsMinutes rather
+// than run uncapped, and an oversized GiveMin (whatever a client's own
+// request happened to carry) must clamp to the same budget, not the minutes
+// themselves.
+func TestApplyMoveClampsGiveMinAsLongAsItTakes(t *testing.T) {
+	r := newTestRun()
+	r.Job.Status = "resigned"
+	res := r.Apply(Proposal{Minutes: 6000, M: 1, S: 1, GiveMin: 0, StartMin: r.CurrentMin}, Source{Kind: "llm"})
+	if res.Minutes != DefaultTuning.AsLongAsMinutes {
+		t.Fatalf("as long as it takes: minutes = %d, want the budget %d", res.Minutes, DefaultTuning.AsLongAsMinutes)
+	}
+
+	r2 := newTestRun()
+	r2.Job.Status = "resigned"
+	res2 := r2.Apply(Proposal{Minutes: 6000, M: 1, S: 1, GiveMin: 6000, StartMin: r2.CurrentMin}, Source{Kind: "llm"})
+	if res2.Minutes != DefaultTuning.AsLongAsMinutes {
+		t.Fatalf("an oversized GiveMin: minutes = %d, want clamped to %d", res2.Minutes, DefaultTuning.AsLongAsMinutes)
+	}
+}
+
+// TestPluginCannotSpendMinutes is the milestone-1 test named in §14: "a
+// plugin's minutes is rejected."
+func TestPluginCannotSpendMinutes(t *testing.T) {
+	r := newTestRun()
+	before := r.Body.Energy
+	res := r.Apply(Proposal{Minutes: 30, Strain: 5}, Source{Kind: "plugin", Name: "notepad"})
+	if len(res.Rejected) == 0 {
+		t.Fatal("expected the minutes/strain to be rejected from a plugin")
+	}
+	if r.Body.Energy != before || r.Busy != nil {
+		t.Fatal("a plugin must not spend the player's time or energy")
+	}
+}
+
+// TestSlipWeighting is the milestone-1 test named in §14: "Over 200 seeds
+// the slip branch is picked 75 ± 7% of the time at E 0 and 50 ± 7% at E 90."
+func TestSlipWeighting(t *testing.T) {
+	frac := func(energy float64, seeds int) float64 {
+		hits := 0
+		p := Proposal{Outcomes: []Outcome{
+			{Weight: 1, Narration: "a slip", Slip: true},
+			{Weight: 1, Narration: "no slip"},
+		}}
+		for seed := 0; seed < seeds; seed++ {
+			r := NewRun("s", int64(seed), 0, Player{})
+			r.Body.Energy = energy
+			res := r.Apply(p, Source{Kind: "llm"})
+			if res.ChosenOutcome == 0 {
+				hits++
+			}
+		}
+		return float64(hits) / float64(seeds)
+	}
+	if got := frac(0, 200); got < 0.68 || got > 0.82 {
+		t.Fatalf("slip fraction at E0 = %.3f, want 0.75 ± 0.07", got)
+	}
+	if got := frac(90, 200); got < 0.43 || got > 0.57 {
+		t.Fatalf("slip fraction at E90 = %.3f, want 0.50 ± 0.07", got)
+	}
+}
+
+// TestMoveAppliedBeforeUntilMinAndWorldKeepsTicking is the milestone-1 test
+// named in §14: "An own-words move is applied before UntilMin, and an
+// arrival due mid-move shows while the founder is busy."
+func TestMoveAppliedBeforeUntilMinAndWorldKeepsTicking(t *testing.T) {
+	r := newTestRun()
+	r.Job.Status = "resigned"
+	r.TimeScaleMs = 1440 * 1000
+	start := r.CurrentMin
+	ms := r.BeginMove(start, 0) // as long as it takes
+	res := r.Apply(Proposal{Minutes: 120, M: ms.M, S: ms.S, GiveMin: ms.GiveMin, StartMin: ms.StartMin}, Source{Kind: "llm"})
+	if res.Minutes != 120 {
+		t.Fatalf("expected a 120-minute move, got %d", res.Minutes)
+	}
+	// Busy (and its UntilMin) exists the instant Apply returns: it is not
+	// waiting for a tick to notice the move landed.
+	if r.Busy == nil || r.Busy.UntilMin != start+120 {
+		t.Fatalf("Busy not set immediately: %+v", r.Busy)
+	}
+
+	r.Pending = append(r.Pending, PendingEvent{ID: "ev-1", DueMin: start + 30, Description: "a call comes in", Probability: 1})
+	// The world no longer holds for a move in flight (§3.1): catching up 60
+	// minutes into a 120-minute move must still process the due arrival.
+	r.CatchUp(r.StartedAt+int64(60)*1000, r.StartedAt+int64(60)*1000)
+	if !r.Pending[0].Fired {
+		t.Fatal("an arrival due mid-move should fire while the founder is busy")
+	}
+	if r.Busy == nil {
+		t.Fatal("the move should still be in progress 60 of its 120 minutes in")
+	}
+}
+
+// ---------- work sessions (§3.4) ----------
+
+func TestWorkSessionCostsEnergyAndOccupies(t *testing.T) {
+	r := newTestRun()
+	r.Job.Status = "resigned"
+	before := r.Body.Energy
+	t0 := r.CurrentMin
+	if err := r.Work(t0, 120); err != nil {
+		t.Fatal(err)
+	}
+	if r.Busy == nil || r.Busy.Kind != "work" || r.Busy.UntilMin != t0+120 {
+		t.Fatalf("Busy not set correctly: %+v", r.Busy)
+	}
+	// M=1 here (fresh run, no debt/caffeine): (2 + 5*120/60)*1 = 12, spread
+	// over the 120 minutes.
+	wantDrain := 12.0 / 120
+	if math.Abs(r.Busy.Drain-wantDrain) > 1e-9 {
+		t.Fatalf("drain = %v, want %v", r.Busy.Drain, wantDrain)
+	}
+	for m := t0; m < t0+120; m += 15 {
+		r.tick(m+15, DefaultTuning.TickMinutes, false, &DayReport{Day: r.CurrentDay})
+	}
+	if math.Abs((before-r.Body.Energy)-12) > 0.01 {
+		t.Fatalf("total energy spent = %v, want 12", before-r.Body.Energy)
+	}
+	if r.Busy != nil {
+		t.Fatal("the session should have ended")
+	}
+}
+
+func TestWorkRefusedWhileBusyOrAsleep(t *testing.T) {
+	r := newTestRun()
+	r.Busy = &Busy{Kind: "move", StartMin: r.CurrentMin, UntilMin: r.CurrentMin + 10}
+	if err := r.Work(r.CurrentMin, 60); err != ErrBusy {
+		t.Fatalf("expected ErrBusy, got %v", err)
+	}
+	r.Busy = nil
+	r.Body.AsleepUntil = r.CurrentMin + 500
+	r.Body.NoWakeUntil = r.CurrentMin + 500 // inside a crash window
+	if err := r.Work(r.CurrentMin, 60); err != ErrAsleep {
+		t.Fatalf("expected ErrAsleep inside NoWakeUntil, got %v", err)
+	}
+}
+
+func TestActionWakesTheFounderUnlessInCrashWindow(t *testing.T) {
+	r := newTestRun()
+	r.Body.AsleepUntil = r.CurrentMin + 500
+	r.Body.AsleepFrom = r.CurrentMin - 100
+	if err := r.Work(r.CurrentMin, 60); err != nil {
+		t.Fatalf("an action should wake the founder first, got %v", err)
+	}
+	if r.Body.AsleepUntil != 0 {
+		t.Fatal("the founder should be awake now")
+	}
+}
+
+// ---------- sleep and "get up" (§3.5) ----------
+
+func TestSleepBounds(t *testing.T) {
+	r := newTestRun()
+	if err := r.Sleep(r.CurrentMin, r.CurrentMin+19); err == nil {
+		t.Fatal("19 minutes is below the 20-minute floor")
+	}
+	if err := r.Sleep(r.CurrentMin, r.CurrentMin+721); err == nil {
+		t.Fatal("721 minutes is above the 12-hour ceiling")
+	}
+	if err := r.Sleep(r.CurrentMin, r.CurrentMin+480); err != nil {
+		t.Fatal(err)
+	}
+	if r.Body.AsleepUntil == 0 {
+		t.Fatal("sleep did not take effect")
+	}
+}
+
+func TestSleepRefusedWhileBusyOrAlreadyAsleep(t *testing.T) {
+	r := newTestRun()
+	r.Busy = &Busy{Kind: "work", StartMin: r.CurrentMin, UntilMin: r.CurrentMin + 10}
+	if err := r.Sleep(r.CurrentMin, r.CurrentMin+480); err != ErrBusy {
+		t.Fatalf("expected ErrBusy, got %v", err)
+	}
+	r.Busy = nil
+	_ = r.Sleep(r.CurrentMin, r.CurrentMin+480)
+	if err := r.Sleep(r.CurrentMin, r.CurrentMin+480); err != ErrAsleep {
+		t.Fatalf("expected ErrAsleep, got %v", err)
+	}
+}
+
+func TestGetUpEndsSleepEarlyButNotDuringACrash(t *testing.T) {
+	r := newTestRun()
+	_ = r.Sleep(r.CurrentMin, r.CurrentMin+480)
+	if err := r.WakeUp(r.CurrentMin + 100); err != nil {
+		t.Fatal(err)
+	}
+	if r.Body.AsleepUntil != 0 {
+		t.Fatal("Get up should end sleep early")
+	}
+
+	r.crash(r.CurrentMin)
+	if err := r.WakeUp(r.Body.AsleepFrom + 10); err != ErrAsleep {
+		t.Fatalf("waking inside NoWakeUntil should refuse, got %v", err)
+	}
+	if err := r.WakeUp(r.Body.NoWakeUntil + 1); err != nil {
+		t.Fatalf("waking after NoWakeUntil should succeed, got %v", err)
+	}
+}
+
+// ---------- coffee/bank-check pushing an occupying action back (§3.4) ----------
+
+func TestCoffeeWhileBusyPushesUntilMinBack(t *testing.T) {
+	r := newTestRun()
+	t0 := r.CurrentMin
+	r.Busy = &Busy{Kind: "work", StartMin: t0, UntilMin: t0 + 60}
+	if _, err := r.Coffee(t0); err != nil {
+		t.Fatal(err)
+	}
+	if r.Busy.UntilMin != t0+60+DefaultTuning.CoffeeMinutes {
+		t.Fatalf("UntilMin = %d, want %d", r.Busy.UntilMin, t0+60+DefaultTuning.CoffeeMinutes)
+	}
+}
+
+// ---------- money, exit, chips, papers, leak-safety: unaffected by the clock rewrite ----------
+
+func TestLLMCannotMintMoney(t *testing.T) {
+	r := newTestRun()
+	res := r.Apply(Proposal{Narration: "A VC wires you money.", Deltas: []Delta{{Op: "money_add", Amount: 10_000_000}}}, Source{Kind: "llm"})
+	if len(res.Rejected) != 1 || r.World.Money != 500_000 {
+		t.Fatalf("mint not rejected: %+v money=%d", res.Rejected, r.World.Money)
+	}
+	res = r.Apply(Proposal{Deltas: []Delta{{Op: "money_add", Amount: -600_000}}}, Source{Kind: "llm"})
+	if len(res.Rejected) != 1 || r.World.Money != 500_000 {
+		t.Fatalf("overspend not rejected: %+v", res.Rejected)
+	}
+}
+
+func TestPluginsCannotTouchCoreState(t *testing.T) {
+	r := newTestRun()
+	src := Source{Kind: "plugin", Name: "notepad"}
+	beforeEnergy := r.Body.Energy
+	res := r.Apply(Proposal{
+		Minutes:   30,
+		Narration: "plugins do not narrate",
+		Deltas: []Delta{
+			{Op: "money_add", Amount: -1},
+			{Op: "users_add", Amount: 5},
+			{Op: "metric_set", Key: "signups", Amount: 3},       // not namespaced
+			{Op: "metric_set", Key: "notepad.notes", Amount: 3}, // ok
+		},
+		Todos:   []string{"Call the CA"},
+		Pending: []PendingProposal{{InDays: 1, Description: "Alarm: follow up with agency", Probability: 1}},
+		NPCs:    []NPCProposal{{Name: "Ravi", Relation: "friend"}},
+	}, src)
+	if r.World.Money != 500_000 || r.World.Users != 0 || r.Body.Energy != beforeEnergy || r.Busy != nil {
+		t.Fatal("plugin changed core state")
+	}
+	if len(res.Applied) != 1 || res.Applied[0].Key != "notepad.notes" {
+		t.Fatalf("applied = %+v", res.Applied)
+	}
+	if len(res.Rejected) != 5 { // minutes, narration, money, users, metric
+		t.Fatalf("expected 5 rejections, got %d: %+v", len(res.Rejected), res.Rejected)
+	}
+	if len(r.Todos) != 1 || len(r.Pending) != 1 || len(r.NPCs) != 1 {
+		t.Fatal("plugin additions not applied")
+	}
+}
+
+func TestOutcomeChoiceIsSeeded(t *testing.T) {
+	p := Proposal{Outcomes: []Outcome{
+		{Weight: 1, Narration: "agency ghosts you"},
+		{Weight: 1, Narration: "agency delivers", Deltas: []Delta{{Op: "build_phase_add", Amount: 1}}},
+	}}
+	a := newTestRun()
+	b := newTestRun()
+	for i := 0; i < 20; i++ {
+		ra := a.Apply(p, Source{Kind: "llm"})
+		rb := b.Apply(p, Source{Kind: "llm"})
+		if ra.ChosenOutcome != rb.ChosenOutcome {
+			t.Fatalf("turn %d: same seed chose different outcomes", i)
+		}
+	}
+}
+
+func TestViewHidesChecklistUntilDiscoveredAndLookCosts(t *testing.T) {
+	r := newTestRun()
+	r.Risks = []RiskItem{{ID: "gst", Label: "No GSTIN"}}
+	if len(r.View().KnownRisks) != 0 {
+		t.Fatal("hidden risk leaked")
+	}
+	r.Apply(Proposal{Deltas: []Delta{{Op: "risk_discover", Key: "gst"}}}, Source{Kind: "llm"})
+	if len(r.View().KnownRisks) != 1 {
+		t.Fatal("discovered risk not shown")
+	}
+	if r.View().Money != nil {
+		t.Fatal("money shown without pin")
+	}
+	before := r.CurrentMin
+	if _, err := r.Look(r.CurrentMin); err != nil {
+		t.Fatal(err)
+	}
+	if r.CurrentMin != before+3 {
+		t.Fatal("checking balance should cost 3 minutes")
+	}
+}
+
+func TestLookIsFreeAndSilentWhenPinned(t *testing.T) {
+	r := newTestRun()
+	r.Apply(Proposal{Deltas: []Delta{{Op: "pin", Key: "money"}}}, Source{Kind: "engine"})
+	before := r.CurrentMin
+	logsBefore := len(r.Log)
+	if _, err := r.Look(r.CurrentMin); err != nil {
+		t.Fatal(err)
+	}
+	if r.CurrentMin != before {
+		t.Fatal("a pinned look should cost no time")
+	}
+	if len(r.Log) != logsBefore {
+		t.Fatal("a pinned look should make no log entry")
+	}
+}
+
+func TestOnlyFounderEndsRun(t *testing.T) {
+	r := newTestRun()
+	if err := r.PlayerExit("shutdown", "burnt out"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Status != "exited" || r.Exit.Note != "burnt out" {
+		t.Fatal("exit not recorded")
+	}
+	res := r.Apply(Proposal{Narration: "x"}, Source{Kind: "llm"})
+	if len(res.Rejected) == 0 {
+		t.Fatal("exited run accepted a proposal")
+	}
+}
+
+func TestLLMCannotExitTheRun(t *testing.T) {
+	r := newTestRun()
+	res := r.Apply(Proposal{Narration: "x", Deltas: []Delta{{Op: "exit", Text: "shutdown"}}}, Source{Kind: "llm"})
+	if r.Status == "exited" {
+		t.Fatal("an LLM-sourced exit delta ended the run; only the founder may")
+	}
+	if len(res.Rejected) == 0 {
+		t.Fatal("expected the exit delta to be rejected")
+	}
+}
 
 func TestChangesWhitelist(t *testing.T) {
 	r := newTestRun()
@@ -512,8 +1058,6 @@ func TestChangesWhitelist(t *testing.T) {
 	}
 }
 
-// ---------- papers ----------
-
 func TestLetGoRecordsMissedThing(t *testing.T) {
 	r := newTestRun()
 	r.Todos = append(r.Todos, Todo{ID: "todo-1-x", Day: 0, Text: "Call the CA"})
@@ -537,8 +1081,6 @@ func TestCloseTodoViaAboutAndTodoClose(t *testing.T) {
 		Todo{ID: "todo-1-a", Day: 0, Text: "Reply to Meera"},
 		Todo{ID: "todo-1-b", Day: 0, Text: "Chase the agency"},
 	)
-	// "about": once a move that took the paper up lands, the game layer
-	// closes it directly.
 	if err := r.CloseTodo(0); err != nil {
 		t.Fatal(err)
 	}
@@ -546,8 +1088,6 @@ func TestCloseTodoViaAboutAndTodoClose(t *testing.T) {
 		t.Fatal("paper taken up was not closed")
 	}
 
-	// todo_close: the narrator decides a move dealt with a paper without
-	// taking it up.
 	res := r.Apply(Proposal{Narration: "x", Deltas: []Delta{{Op: "todo_close", Key: "t1"}}}, Source{Kind: "llm"})
 	if len(res.Rejected) != 0 {
 		t.Fatalf("todo_close rejected: %+v", res.Rejected)
@@ -569,7 +1109,55 @@ func TestPluginsCannotUseTodoClose(t *testing.T) {
 	}
 }
 
-// ---------- leak-safe View ----------
+// ---------- migrating a run saved before the minute clock (§10) ----------
+
+func TestMigrateOldRunShape(t *testing.T) {
+	// A run as the watch-based engine would have saved it: no start_date,
+	// body or job, current_watch and anchor_day instead of the fields Run
+	// now has.
+	old := []byte(`{
+		"id": "old1", "seed": 7, "started_at": 1000000,
+		"time_scale_ms": 3600000, "anchor_day": 3, "current_day": 5, "current_watch": 2,
+		"status": "active", "player": {"idea": "x"}, "world": {"money": 42},
+		"pending": [{"id": "ev-1", "due_day": 6, "due_watch": 1, "source": "llm", "description": "callback", "probability": 1}]
+	}`)
+	var r Run
+	if err := json.Unmarshal(old, &r); err != nil {
+		t.Fatal(err)
+	}
+	r.Migrate(old)
+
+	if r.StartDate == "" {
+		t.Fatal("StartDate not backfilled")
+	}
+	// day 5, watch 2 resolved -> 3rd 360-min block, one tick short of it so
+	// the next catch-up still crosses any boundary that lands on (finding).
+	if want := int64(5)*1440 + 360*3 - DefaultTuning.TickMinutes; r.CurrentMin != want {
+		t.Fatalf("CurrentMin = %d, want %d", r.CurrentMin, want)
+	}
+	if len(r.Pending) != 1 || r.Pending[0].DueMin != 6*1440+360*1 {
+		t.Fatalf("pending DueMin not migrated from due_day/due_watch: %+v", r.Pending)
+	}
+	if r.AnchorMin != 3*1440 {
+		t.Fatalf("AnchorMin = %d, want %d", r.AnchorMin, 3*1440)
+	}
+	if r.Body.Energy != 80 {
+		t.Fatalf("Body not reset to a fresh E80: %+v", r.Body)
+	}
+	if r.Job.Status != "employed" || r.Job.From != 600 || r.Job.To != 1140 {
+		t.Fatalf("Job not defaulted: %+v", r.Job)
+	}
+	if r.World.Money != 42 {
+		t.Fatal("an ordinary field (money) should survive the plain Unmarshal untouched")
+	}
+
+	// A no-op on a current-shape run (StartDate already set).
+	r.Body.Energy = 12 // a value Migrate would clobber if it ran again
+	r.Migrate(old)
+	if r.Body.Energy != 12 {
+		t.Fatal("Migrate should be a no-op once StartDate is set")
+	}
+}
 
 func TestViewIsLeakSafe(t *testing.T) {
 	r := newTestRun()

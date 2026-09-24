@@ -134,20 +134,18 @@ func TestWholeLoop(t *testing.T) {
 	if code != 200 || !strings.Contains(body, "Tell my father") || !strings.Contains(body, "raw model output") {
 		t.Fatalf("act failed: %d\n%s", code, body)
 	}
-	if !strings.Contains(body, "slots left <b>3</b>") {
-		t.Fatalf("slot not consumed:\n%s", body)
+	if !strings.Contains(body, "busy until") {
+		t.Fatalf("the landed move should leave the founder busy:\n%s", body)
 	}
 
-	// Money hidden until pinned; checking costs a slot.
+	// Money hidden until pinned; checking the bank is allowed even mid-move
+	// (docs/GAME_SCREEN.md §3.4: opening an app is one of the things a busy
+	// founder can still do).
 	if strings.Contains(body, "money <b>") {
 		t.Fatal("money shown without pin")
 	}
-	// Watches bind attention to the time of day (docs/GAME_SCREEN.md §8): the
-	// act above played into Morning (watch 0), so a look needs real time to
-	// reach Afternoon (watch 1) before another watch is free.
-	g.Now = func() int64 { return 1_000_000 + 2_600 }
 	_, body = post(t, c, runURL+"/balance", nil, true)
-	if !strings.Contains(body, "₹6,00,000") || !strings.Contains(body, "slots left <b>2</b>") {
+	if !strings.Contains(body, "₹6,00,000") {
 		t.Fatalf("balance check wrong:\n%s", body)
 	}
 	_, body = post(t, c, runURL+"/pin", nil, true)
@@ -171,8 +169,8 @@ func TestWholeLoop(t *testing.T) {
 	if !strings.Contains(body, "Reminder you set: chase the agency") {
 		t.Fatalf("reminder did not fire:\n%s", body)
 	}
-	if !strings.Contains(body, "Day <b>2</b>") || !strings.Contains(body, "slots left <b>4</b>") {
-		t.Fatalf("clock did not advance / slots not reset:\n%s", body)
+	if !strings.Contains(body, "Day <b>2</b>") {
+		t.Fatalf("clock did not advance:\n%s", body)
 	}
 
 	// Let a paper go; the engine remembers.
@@ -208,6 +206,75 @@ func TestWholeLoop(t *testing.T) {
 	get(t, c2, m[1])
 	if code, _ := get(t, c2, runURL); code != 404 {
 		t.Fatalf("run leaked to another player: %d", code)
+	}
+}
+
+// TestClassicHUDTopBarPauseAndPoll is the fix for a finding: the day/time/
+// energy HUD sits at the top of the classic screen, above the log, with
+// Pause/Resume and a cups line that stays hidden until there is a cup, and
+// its own poll route keeps the run's `seen` presence current.
+func TestClassicHUDTopBarPauseAndPoll(t *testing.T) {
+	ts, _ := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+
+	_, body := post(t, c, ts.URL+"/login", url.Values{"email": {"hud@example.com"}}, false)
+	m := regexp.MustCompile(`href="(` + regexp.QuoteMeta(ts.URL) + `/login/[a-f0-9]+)"`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("no magic link in page:\n%s", body)
+	}
+	get(t, c, m[1])
+	post(t, c, ts.URL+"/settings", url.Values{"base_url": {"http://fake"}, "model": {"fake"}, "api_key": {"sk-secret"}}, false)
+
+	resp, err := c.PostForm(ts.URL+"/new", url.Values{
+		"job": {"backend dev"}, "idea": {"A HUD"}, "technical": {"yes"},
+		"age": {"30"}, "marital": {"single"}, "kids": {"none"}, "savings": {"1,00,000"},
+		"time_scale_ms": {"10000"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runURL := resp.Request.URL.String()
+	resp.Body.Close()
+
+	code, body := get(t, c, runURL)
+	if code != 200 {
+		t.Fatalf("run page: %d", code)
+	}
+	if hudAt, logAt := strings.Index(body, `id="hud"`), strings.Index(body, `class="log"`); hudAt < 0 || logAt < 0 || hudAt > logAt {
+		t.Fatalf("HUD is not above the log:\n%s", body)
+	}
+	if strings.Contains(body, "cups today") {
+		t.Fatal("cups line should be hidden at zero cups")
+	}
+	if strings.Contains(body, "that took a slot") {
+		t.Fatal("leftover slot copy")
+	}
+	if !strings.Contains(body, ">Pause<") {
+		t.Fatalf("expected a Pause control in the HUD:\n%s", body)
+	}
+
+	// A cup shows the count once there is one (finding: the cups line was
+	// unconditional before, always reading "0 cups today").
+	_, body = post(t, c, runURL+"/coffee", nil, true)
+	if !strings.Contains(body, "1 cup today") {
+		t.Fatalf("cup not shown:\n%s", body)
+	}
+
+	// Pause, then Resume, through the classic routes (finding).
+	_, body = post(t, c, runURL+"/pause", nil, true)
+	if !strings.Contains(body, ">Resume<") {
+		t.Fatalf("pause did not flip the control:\n%s", body)
+	}
+	_, body = post(t, c, runURL+"/resume", nil, true)
+	if !strings.Contains(body, ">Pause<") {
+		t.Fatalf("resume did not flip the control back:\n%s", body)
+	}
+
+	// The HUD's own poll route renders just the fragment (finding, presence).
+	code, body = get(t, c, runURL+"/hud")
+	if code != 200 || !strings.Contains(body, `id="hud"`) {
+		t.Fatalf("hud poll: %d\n%s", code, body)
 	}
 }
 

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -22,8 +23,17 @@ type Proposal struct {
 	// fallback in Apply).
 	Headline string `json:"headline,omitempty"`
 
-	// SlotCost is how much of the day the action consumed. The engine clamps.
-	SlotCost int `json:"slot_cost,omitempty"`
+	// Kind is "move" (default) or "deep": a deep move costs more per hour and
+	// has a higher minutes floor (§3.3). Minutes is the model's own fresh
+	// (unstretched) estimate; the engine stretches it by S and clamps it.
+	// Strain is -4..8 (clamped): a hard conversation costs more, a warm one
+	// gives energy back. WorkOn ("" | "p{n}") ties the move to a phase; kept
+	// for the wire shape milestone 4 needs, ignored until Product/Phases
+	// exists.
+	Kind    string  `json:"kind,omitempty"`
+	Minutes float64 `json:"minutes,omitempty"`
+	Strain  float64 `json:"strain,omitempty"`
+	WorkOn  string  `json:"work_on,omitempty"`
 
 	// Outcomes are mutually exclusive alternatives. The engine picks one by
 	// weight using the run's seeded RNG. Empty means "no branching".
@@ -38,9 +48,17 @@ type Proposal struct {
 
 	// Action and About are never set from JSON: the game layer fills them in
 	// (the player's words verbatim, and the text of the paper taken up)
-	// before calling Apply, so the model cannot forge them.
-	Action string `json:"-"`
-	About  string `json:"-"`
+	// before calling Apply, so the model cannot forge them. M, S, GiveMin and
+	// StartMin are the body factors the game layer computed when the move
+	// began (§3.4: "rolled against the same state the prose was written
+	// for"), likewise never settable by the model. GiveMin <= 0 means
+	// uncapped ("as long as it takes").
+	Action   string  `json:"-"`
+	About    string  `json:"-"`
+	M        float64 `json:"-"`
+	S        float64 `json:"-"`
+	GiveMin  int64   `json:"-"`
+	StartMin int64   `json:"-"`
 }
 
 type Outcome struct {
@@ -48,6 +66,9 @@ type Outcome struct {
 	Narration string  `json:"narration"`
 	Headline  string  `json:"headline,omitempty"`
 	Deltas    []Delta `json:"deltas,omitempty"`
+	// Slip marks the founder's own mistake: its weight is boosted the more
+	// tired they are (§3.3) before the roll.
+	Slip bool `json:"slip,omitempty"`
 }
 
 type PendingProposal struct {
@@ -116,10 +137,9 @@ type Result struct {
 	Outcome       string      `json:"outcome,omitempty"`  // the rolled branch's own prose
 	Rolled        bool        `json:"rolled,omitempty"`   // len(Outcomes) >= 2
 	ChosenOutcome int         `json:"chosen_outcome"`     // -1 if none
-	SlotCost      int         `json:"slot_cost"`
+	Minutes       int64       `json:"minutes,omitempty"`  // actual minutes the landed move took
 	Applied       []Delta     `json:"applied"`
 	Rejected      []Rejection `json:"rejected"`
-	DayEnded      bool        `json:"day_ended"`
 }
 
 // MaxLLMIncomePerTurn caps positive money from a single LLM turn. The model
@@ -136,26 +156,17 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 		return res
 	}
 
-	// The watch this move lands in, read before the cost is subtracted.
-	watch := r.NextFreeWatch()
+	// The minute this move lands at, read before it advances the clock.
+	atMin := r.CurrentMin
 
-	// Slot cost. Plugins cannot spend the player's time; only the engine
-	// decides that (from the LLM's proposal, clamped).
+	// A landed move: only the LLM proposes minutes/strain, and only the
+	// engine (via the game layer, which sets M/S/GiveMin/StartMin before
+	// calling Apply) decides what they cost. A plugin proposing minutes is
+	// rejected outright; it may not spend the player's time (§3.3, §10).
 	if src.Kind == "llm" {
-		cost := p.SlotCost
-		if cost < 1 {
-			cost = 1
-		}
-		if cost > r.SlotsLeft {
-			cost = r.SlotsLeft
-		}
-		res.SlotCost = cost
-		r.SlotsLeft -= cost
-		if r.SlotsLeft <= 0 {
-			res.DayEnded = true
-		}
-	} else if p.SlotCost != 0 {
-		res.Rejected = append(res.Rejected, Rejection{"slot_cost", src.String() + " may not spend time"})
+		atMin = r.applyMove(&res, p)
+	} else if p.Minutes != 0 || p.Strain != 0 {
+		res.Rejected = append(res.Rejected, Rejection{"minutes", src.String() + " may not spend time"})
 	}
 
 	// Narration: LLM only.
@@ -165,13 +176,19 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 		res.Rejected = append(res.Rejected, Rejection{"narration", src.String() + " may not narrate"})
 	}
 
-	// Pick an outcome.
+	// Pick an outcome. A slip's weight is boosted the more tired the founder
+	// is before the roll (§3.3): at full weight parity this triples at E 0
+	// and leaves 50/50 alone at E 90-plus.
 	deltas := append([]Delta(nil), p.Deltas...)
 	var chosenNarration string
 	if len(p.Outcomes) > 0 {
+		slipMult := 1 + DefaultTuning.SlipWeightMult*math.Max(0, DefaultTuning.SlipEAt-r.Body.Energy)/DefaultTuning.SlipEAt
 		w := make([]float64, len(p.Outcomes))
 		for i, o := range p.Outcomes {
 			w[i] = o.Weight
+			if o.Slip {
+				w[i] *= slipMult
+			}
 		}
 		idx := r.Pick(w)
 		res.ChosenOutcome = idx
@@ -232,8 +249,7 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 		}
 		r.Pending = append(r.Pending, PendingEvent{
 			ID:          fmt.Sprintf("ev-%d-%d", r.CurrentDay, len(r.Pending)),
-			DueDay:      r.CurrentDay + pe.InDays,
-			DueWatch:    r.Between(0, 3),
+			DueMin:      (int64(r.CurrentDay)+int64(pe.InDays))*1440 + int64(r.Between(0, 1439)),
 			Source:      src.String(),
 			Description: strings.TrimSpace(pe.Description),
 			Probability: clamp01(pe.Probability),
@@ -272,11 +288,76 @@ func (r *Run) Apply(p Proposal, src Source) Result {
 	if res.Narration != "" {
 		r.Log = append(r.Log, LogEntry{
 			Day: r.CurrentDay, Kind: "narration", Text: res.Narration, Source: src.String(),
-			Watch: watch, Action: p.Action, About: p.About, Headline: res.Headline,
-			Outcome: res.Outcome, Rolled: res.Rolled, Cost: res.SlotCost, Changes: changes,
+			AtMin: atMin, Action: p.Action, About: p.About, Headline: res.Headline,
+			Outcome: res.Outcome, Rolled: res.Rolled, Minutes: res.Minutes, Changes: changes,
 		})
 	}
 	return res
+}
+
+// applyMove computes a landed move's actual minutes and energy cost against
+// the body factors captured when it began (p.M, p.S: §3.4, "rolled against
+// the same state the prose was written for"), sets the resulting Busy, and
+// returns the minute the move started at (for the log entry and for dating
+// whatever todos/pending events it creates). The energy is deducted in one
+// shot rather than spread tick by tick over the busy stretch that follows:
+// the total is the same either way, and nothing can interleave with a move
+// in progress (§3.4, "no breaking off"), so the difference is unobservable.
+func (r *Run) applyMove(res *Result, p Proposal) int64 {
+	deep := p.Kind == "deep"
+	floor := DefaultTuning.MoveFloorMin
+	perHour := DefaultTuning.MovePerHour
+	if deep {
+		floor = DefaultTuning.DeepFloorMin
+		perHour = DefaultTuning.DeepPerHour
+	}
+	m, s := p.M, p.S
+	if m <= 0 {
+		m = 1
+	}
+	if s <= 0 {
+		s = 1
+	}
+	fresh := p.Minutes
+	if fresh <= 0 {
+		fresh = floor
+	}
+	actual := fresh * s
+	if actual < floor {
+		actual = floor
+	}
+	// GiveMin is untrusted here: it started as whatever the client's own
+	// request carried, and 0 or less means "as long as it takes" — never
+	// "uncapped". Both are clamped to the same budget the prompt itself was
+	// told (§3.4's 8 h), or a hostile or mistaken minutes/give_min could
+	// occupy the founder for days (finding).
+	give := p.GiveMin
+	if give <= 0 || give > DefaultTuning.AsLongAsMinutes {
+		give = DefaultTuning.AsLongAsMinutes
+	}
+	if actual > float64(give) {
+		actual = float64(give)
+	}
+	minutes := int64(math.Round(actual))
+	if minutes < 1 {
+		minutes = 1
+	}
+
+	strain := clampStrain(p.Strain)
+	cost := (DefaultTuning.MoveBase+perHour*float64(minutes)/60)*m + strain
+	r.spendEnergy(cost)
+
+	start := p.StartMin
+	if start <= 0 {
+		start = r.CurrentMin
+	}
+	until := start + minutes
+	if until < r.CurrentMin {
+		until = r.CurrentMin
+	}
+	r.Busy = &Busy{Kind: "move", Text: p.Action, About: p.About, StartMin: start, UntilMin: until}
+	res.Minutes = minutes
+	return start
 }
 
 // FirstHeadline is the Headline fallback when neither the chosen outcome nor
@@ -574,24 +655,28 @@ func (r *Run) todoAt(i int) (*Todo, error) {
 	return t, nil
 }
 
-// Look is the player deliberately looking at their money. Pinned, it is
-// free and makes no log entry. Otherwise it costs watch w (refused exactly
-// like any other move into an already-spent watch, which is what stops a
-// free look once the day is over).
-func (r *Run) Look(w int) (int64, error) {
+// Look is the player deliberately looking at their money: a "check", 3
+// minutes (§3.3's Bank row), allowed while busy (opening an app is one of
+// the things §3.4 allows mid-move), waking the founder first if asleep.
+// Pinned, it is free and makes no log entry. Like Coffee, it jumps the clock
+// by its own fixed minutes at once (docs/DECISIONS.md 2026-09-24); CatchUp,
+// not Look, is what must tolerate that (finding, fixed in CatchUp).
+func (r *Run) Look(t int64) (int64, error) {
 	if r.isPinned("money") {
 		return r.World.Money, nil
 	}
-	if err := r.StartWatch(w); err != nil {
+	if err := r.AutoWake(t); err != nil {
 		return 0, err
 	}
-	r.SlotsLeft--
 	amt := r.World.Money
 	headline := "₹" + Rupees(amt)
 	r.Log = append(r.Log, LogEntry{
-		Day: r.CurrentDay, Kind: "look", Watch: w, Cost: 1,
+		Day: r.CurrentDay, Kind: "look", AtMin: t, Minutes: 3,
 		Headline: headline, Text: "You check the balance: " + headline + ".",
 	})
+	r.pushBusy(3)
+	r.CurrentMin = t + 3
+	r.CurrentDay = int(r.CurrentMin / 1440)
 	return amt, nil
 }
 

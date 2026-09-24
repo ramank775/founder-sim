@@ -18,9 +18,9 @@ type Fake struct {
 	// Script, if non-empty, is returned in order instead of the defaults.
 	Script []string
 	// Delay, if set (FOUNDER_SIM_FAKE_LLM_DELAY), is slept before answering,
-	// so the watch's fuse-is-the-wait pacing (docs/GAME_SCREEN.md §3.4) can be
-	// seen in dev without a real model. Zero value (the default in every
-	// test) answers at once.
+	// so a move's "busy" pacing (docs/GAME_SCREEN.md §3.4) can be seen in dev
+	// without a real model. Zero value (the default in every test) answers
+	// at once.
 	Delay time.Duration
 }
 
@@ -52,7 +52,8 @@ func (f *Fake) Complete(ctx context.Context, req Request) (Response, error) {
 		out := map[string]any{
 			"narration": "You spend part of the day on: " + strings.TrimSpace(action) + ". (fake model)",
 			"headline":  "Fake narrator responds",
-			"slot_cost": 1,
+			"kind":      "move",
+			"minutes":   30,
 			"outcomes": []map[string]any{
 				{"weight": 0.6, "narration": "It goes roughly as planned.", "headline": "It goes as planned"},
 				{"weight": 0.4, "narration": "It takes longer than you thought and someone calls mid-way.",

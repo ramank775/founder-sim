@@ -1,12 +1,12 @@
 # Spend the day: time and energy on what people ask and what you build
 
-This is the design for the run, dated 2026-09-24. It replaces "Four Watches", which git keeps (`git show d4d854c:docs/GAME_SCREEN.md`). Three part-designs were written without seeing each other: the human model, world pressure with the product, and the screen directions. This document is the one design that reconciles them. Every number is tuning and lives in one engine `Tuning` struct unless it is marked as content. The energy figures below come from a throwaway per-minute simulation of exactly these formulas. Raman decides the forks in §15.
+This is the design for the run, dated 2026-09-24. It replaces "Four Watches", which git keeps (`git show d4d854c:docs/GAME_SCREEN.md`). Three part-designs were written without seeing each other: the human model, world pressure with the product, and the screen directions. This document is the one design that reconciles them. Every number is tuning and lives in one engine `Tuning` struct unless it is marked as content. The energy figures below come from a throwaway per-minute simulation of exactly these formulas. Raman's answers of 2026-09-24 are folded in as decisions where they apply; §15 keeps what is still open.
 
 ## 1. What changed and why
 
 | Raman | What it became |
 |---|---|
-| "It's a GAME NOT A CHATBOT … keep the game dynamics in picture like story line - timeline. Although user can pause which is fine." | No feed, no chat box, and no chat bubbles anywhere, apps included (§7.1). Most decisions are taps and time the player gives to things. Own words are kept for open situations. The day is drawn as the founder spent it, and the days stack into a storyline with chapter marks. What the founder knows is coming is drawn ahead of now. Pause stays. |
+| "It's a GAME NOT A CHATBOT … keep the game dynamics in picture like story line - timeline. Although user can pause which is fine." | No feed, no chat box, and no chat bubbles anywhere, apps included (§7.3). Most decisions are taps and time the player gives to things. Own words are kept for open situations. The day is drawn as the founder spent it, and the days stack into a storyline with chapter marks. What the founder knows is coming is drawn ahead of now. Pause stays. |
 | "Daily interactive items we should have: email, messages, call, person walk in, reminders as interrupts to build the pressures." | Every day deals arrivals, including a call and a walk-in whenever someone could make one. Reminders fire for every deadline the founder has seen. Silence escalates (§4). |
 | "Based on the role tech vs non-tech product timeline. User should outline its product … boring parts have to be highlighted and decisions need to be made." | The outline becomes phases drawn as lanes on a timeline (§5). `Player.Technical` decides how fast the founder builds and whether they see the truth of the build. The grind arrives as forms with their real time cost printed on them. For each one the founder does it, pays someone, or lets it slide. |
 | "NPC asks, you answer" | Only a person asks, and only about something already between them and the founder. Accept and Decline cost a tap and no model call. Reply… takes the player's own words. Silence is remembered. |
@@ -14,7 +14,10 @@ This is the design for the run, dated 2026-09-24. It replaces "Four Watches", wh
 | "Treat energy and time as game currency … Sleep recharges energy … coffee to gain energy, but it builds up decision cost and slows down energy recovery." | Only sleep restores energy fully. Coffee lifts the bar, but while it is in the system every decision is slower, and a late cup lowers the next morning's end-stop. |
 | "Use multiple messengers, basically represents social media as well, few famous ones only." | WhatsApp, Email, LinkedIn, Instagram and X, plus SMS for the bank and OTPs. Each app is an inbox and also a place to act. Opening one costs time, and feeds can eat an evening. |
 | "Search tool: allow them to search for the specific decision they want to make." Then: "It gives hint but they have to find." | Search runs over content with no model. Snippets stop short, and numbers show only their low end. Reading further costs time and still stops short. Threads never resolve, and some results are wrong (§5.6). |
-| Preact + htm + signals; Citizen Sleeper, Cultist Simulator, Papers Please, Pentiment, Suzerain, 80 Days | Kept. §7.1 says where each reference shows. Raman picks one of three screens. |
+| Preact + htm + signals; Citizen Sleeper, Cultist Simulator, Papers Please, Pentiment, Suzerain, 80 Days | Kept. §7.7 says where each reference shows. |
+| "Screen is way too heavy — keep apps in their own section … List of todos prepared — basically a whiteboard, but you have to add items to it. Widget style — allow them to choose what they want to see there." | One light screen replaces the three directions (§7). Home is widgets the player picks. Apps sit in a drawer, and each opens as its own screen. The whiteboard holds only what the player writes on it. |
+| "Energy bar and time at the top always." | A top bar on every screen: the day and time, the bar with its end-stop, busy or asleep, and Pause (§7.1). |
+| Clock, absence, documents (answered 2026-09-24) | No jumping the clock: pause is the only escape (§3.1). Absence stays harsh as designed (§4.5). The documents folder is kept (§6). |
 
 Where the parts disagreed, this won:
 - **Grain.** The world ticks every 15 in-game minutes. Chance rolls happen once per in-game hour.
@@ -28,7 +31,7 @@ Where the parts disagreed, this won:
 
 The clock runs. The founder tires, sleeps and drinks coffee. People and offices reach them by message, call, knock and reminder on their own clock, in calm weeks and stormy ones. The player spends minutes and energy on these: a tap to answer someone, a work session on a phase, a move in their own words, opening an app, a search, a coffee, sleep. Whatever they leave alone is remembered and comes back sharper. Nothing is offered and nothing is scored.
 
-Thursday, day 12, at the default scale: 1 day is 1 real hour, so an in-game minute is 2.5 real seconds. Meera is non-technical and still employed (office 10 to 7). Her B2C app's Sign-in phase is being built by Pixelcraft, an agency. E is hidden; she sees only the bar. The screen words assume direction C.
+Thursday, day 12, at the default scale: 1 day is 1 real hour, so an in-game minute is 2.5 real seconds. Meera is non-technical and still employed (office 10 to 7). Her B2C app's Sign-in phase is being built by Pixelcraft, an agency. E is hidden; she sees only the bar. The screen words are §7's.
 
 | Real | In-game | What happens | E |
 |---|---|---|---|
@@ -60,6 +63,7 @@ If she never settles the invoice, it expires on Saturday at 6 pm. A missed thing
 - Day 0 takes the real date the run started (`StartDate`), so weekdays, the 1st and GST due dates fall where a calendar puts them. After that the calendar runs at the time scale: dates are consistent with a calendar but are not the wall's date. A run starts at 7 am, awake, at E 80.
 - Catch-up walks 15-minute ticks from `CurrentMin` to `MinuteAt(now)`, capped at 60 days (5,760 ticks). Each tick runs, in order: (1) the body; (2) at 6 am, dawn: heat, the day's deal of arrivals, vendor progress, resetting cups and stress, the 1st, and the ledger card; (3) due items in `T` order: arrivals, rungs, expiries, rings and waits that end, planned blocks, pending events; (4) on the hour: risks at `1−(1−p_week)^(1/168)`, and missed things three or more days old resurfacing at `1−0.92^(1/24)`; (5) the crash and bedtime checks.
 - **The world no longer holds while a move is under way.** A move may run past midnight or dawn.
+- **No jumping the clock** (decided, Raman, 2026-09-24). Nights and work sessions run in real time: an 8 h sleep is 20 real minutes and a 2 h session is 5. There is no "sleep through" and no "skip to the end". Pause is the only escape from the clock, and nights and sessions are the natural moments to leave.
 - **Presence.** `seen[run]` is the last GET poll, kept in memory. Any tick more than 60 real seconds after it is an away tick. After a restart, every tick is away until the next poll.
 
 ### 3.2 State (`engine/body.go`)
@@ -92,7 +96,7 @@ slip       outcomes marked slip weigh × (1 + 2 × max(0, 30 − E)/30) before t
 |---|---|---|---|---|---|---|
 | `tap` | Accept, Decline, Pick up, Decline call, Let it go | 1 | 0 | 2 | yes | no |
 | `talk` | a call picked up, a visitor, a meeting, an accepted ask's work | 1 | 4 | the template's or the ask's | yes, never capped | no |
-| `check` | open an app or the bank, "More" on a feed | 0.5 | 0 | the app's: SMS 1, WhatsApp 3, Bank 3, Email 5, feeds 8 | no | no |
+| `check` | open an app or the bank, "More" on a feed | 0.5 | 0 | the app's (§7.3): SMS, Phone, Calendar and Documents 1, WhatsApp 3, Bank 3, Email 5, feeds 8 | no | no |
 | `read` | search, read further, contact a lead | 1 | 4 | 5 · the result's · 5 | yes | no |
 | `work` | a session on a phase: Build or Test | 2 | 5 | exactly the length given | no: the output is divided by S | no |
 | `move` | own words: call, meet, file, post, outreach, Reply… | 2 | 3 (`deep`: 5) | the model's fresh estimate × S, floor 10 (deep 30), capped by Give it (Reply…: 60) | yes | yes |
@@ -152,6 +156,8 @@ type Ask struct { Question string; Accept, Decline []Outcome; WorkMin int; Meet 
 ```
 Old todos become `paper` messages. Public ids stay `t{index}`, and `LetGo`, `Close` and `MissedThing` are kept. `PendingEvent` gains `Msg *Message`, so rungs, the model's messages, replies and candidates all wait in the one queue that exists today.
 
+The Four Watches board's todos-as-papers are replaced by two things. The inbox is the engine's account of what people and offices want, and papers stay in it as one channel, for grind and things with no sender (the Papers tray in Documents, §7.3). The whiteboard (§7.4) is the only to-do list, and only the player writes on it. It is player state kept beside plugin state, never an engine todo, and nothing in `Run` reads it. A to-do the model or a plugin proposes lands as a paper.
+
 ### 4.2 Channels (content: `channels.jsonl`)
 | App | Who reaches the founder there | Acting there | B2B · B2C · deep tech |
 |---|---|---|---|
@@ -167,7 +173,7 @@ Old todos become `paper` messages. Public ids stay `t{index}`, and `LetGo`, `Clo
 An app whose segment weight is below 0.3 stays off the phone until something arrives there. The app verbs are tools, like a keyboard, and nothing suggests what to write.
 
 ### 4.3 How each one arrives
-- **Messages** land at their minute and show three things: an unread badge, a pin on the day, and a banner that names only the app and the sender. The text, subject, ask and deadline reach the client only after the app has been opened since the message arrived; that open is the check the player paid for. Opening an app reads everything in it. WhatsApp, LinkedIn, Instagram and X show the sender "seen"; email and SMS don't. Bad news costs its stress when it is read.
+- **Messages** land at their minute and show three things: an unread badge (on Apps and in the drawer, §7.3), a pin on Today, and a banner that names only the app and the sender. The text, subject, ask and deadline reach the client only after the app has been opened since the message arrived; that open is the check the player paid for. Opening an app reads everything in it. WhatsApp, LinkedIn, Instagram and X show the sender "seen"; email and SMS don't. Bad news costs its stress when it is read.
 - **Calls.** With the player present, a call rings for 20 real seconds, converted into in-game minutes when it arrives (8 at the default scale). Pick up is `talk` for the template's talk time; Decline is a tap. A call that isn't answered, or arrives while away or asleep, is missed at once, and its thread moves to the next rung.
 - **Walk-ins.** With the player present, the visitor waits in a banner for 60 real seconds (24 in-game minutes at the default scale). The choices are Accept, Decline or Reply…, and the talk time is spent whatever the answer. Unanswered, or while away: "{name} came by." It counts as ignored twice. While asleep: the visitor comes at the wake minute.
 - **Meetings.** An accepted `Meet` is drawn ahead on the strip. When the time comes: `here`: the person arrives as a call or a walk-in; `there`: a banner "{what} · now" offers `Go · about {n} min`. If nobody taps it, the meeting passes and counts as ignored.
@@ -183,6 +189,7 @@ An app whose segment weight is below 0.3 stays off the phone until something arr
 - **Expiry.** A message expires at `DueAt`, or else at the template's `ignore_after` (default 24 h, never shown). On expiry, in order: (1) `State` becomes `missed`, and a `MissedThing` is recorded. (2) The template's `on_expire` branch rolls, so the default still lands. (3) The rung's `on_ignore` applies. (4) The next rung is scheduled after its `after_min`, halved if the message was seen.
 - **Closing.** Accept or Decline on any rung closes the thread, and so does the narrator settling it. After the last rung the thread closes with that rung's `on_ignore`. Engine-only ops are idempotent, so a vendor who is already paused stays paused.
 - **Ladders** (content): **Family:** WhatsApp, then a call (+1 d), then a walk-in (+2 d), each costing −0.1 disposition. Below −0.5, templates gated on disposition turn sharper: the same conversation, sharper each time. **Vendor payment:** email, then a WhatsApp "gentle reminder" (+2 d), then a call (+1 d), then "work on hold" with the vendor paused (+2 d), then a final notice (+7 d). After that the vendor leaves, with a hidden "handover without docs" issue. **Customer:** WhatsApp, then an email "any update?" (+2 d), then silence and one user fewer. **Manager:** startup work in office hours is noticed with p 0.05 per hour, which brings a call and then an email from HR. **Bank KYC:** an SMS and an email, then "frozen on {date}", then a frozen account where payments fail until a branch visit.
+- **Absence is harsh, as designed** (decided, Raman, 2026-09-24). Ladders don't slow down while nobody is playing. Three days away means expired asks, ladders at their last rung, and perhaps a vendor gone. Pause is how the player stops the world.
 - **Hours.** People send only in their `active` hours (archetype, default 7 to 22). A rung that would fall outside them moves to the next start. Labelled senders (the bank, OTPs, the apps' own notifications) arrive at any hour.
 
 ### 4.6 Cadence
@@ -230,7 +237,7 @@ An app whose segment weight is below 0.3 stays off the phone until something arr
 - **A landing page** is a 4–8 h mini-phase. The waitlist is a metric: seeing it takes a look unless it is pinned.
 
 ### 5.5 The boring parts
-- **Marked, not judged.** Grind templates carry `grind: true` and arrive as papers that look like forms (typed, with a stamp box and the office's name), not as a person's message. They land on the Papers tray and in the app they came through. Each shows its real work on its face: "Bank statements for the CA · by the 5th · about 45 min".
+- **Marked, not judged.** Grind templates carry `grind: true` and arrive as papers that look like forms (typed, with a stamp box and the office's name), not as a person's message. They land in the app they came through, or, with no sender, on the Papers tray in Documents (§7.3). Each shows its real work on its face: "Bank statements for the CA · by the 5th · about 45 min".
 - **The founder's grind:** statements for the CA, the invoice procurement needs before it pays, bank KYC, full and final settlement during notice, GST returns.
 - **The builder's grind:** after a phase ships, deploying it (a paper, 1–3 h); for a B2C app, app store review: submit, and App Review answers in 1–7 days, sometimes with a rejection and its reason; domain and hosting renewals; users' symptom reports piling up for triage.
 - **Every one is a decision.** Do it yourself, at a cost in time and energy. Pay someone: a person the founder already works with may ask, such as the CA's "Shall I file your GST every month? ₹1,500". Or let it slide, and its ladder runs.
@@ -254,64 +261,169 @@ An app whose segment weight is below 0.3 stays off the phone until something arr
 - **Lint.** `validate` rejects "should", "recommend", "best", "better", "cheaper", "avoid", "make sure", "don't forget", "you must" and "you need to" in any text search can show (fact claims, friction, scene situations, hints, leads) and in `lines.jsonl`. Records that trip it are reworded in the same commit. People's message templates are exempt, because people nag, but §4.4 binds them.
 
 ## 6. The founder's sheet
-- **Body:** the portrait, the bar with its end-stop, cups today, busy or asleep (§3.6).
+- **Body:** the portrait, the bar with its end-stop, cups today, busy or asleep (§3.6), all in the top bar (§7.1).
 - **Job:** `Employed · office 10–7` (weekdays, set at the start), `On notice · last day 14 Nov`, or `Resigned`. Salary lands by SMS on the 1st. The founder resigns in their own words: the narrator proposes `job_set notice`, and the engine sets the last day (60 days unless the new-run form said otherwise). The last day is drawn ahead on the strip. The family's job-talk ladder starts at the resignation, and again at the first month without a salary.
-- **Documents** (if kept, §15): a folder that starts with PAN, Aadhaar and address proof. DSC, DIN, incorporation certificate, GSTIN, current account, Udyam, trademark, domain and gateway approval appear once applied for. Shown: each document's state (applied, issued or rejected), its dates, and any rejection reason. Hidden: flaws, such as PAN and Aadhaar names that differ (p 0.15) or address proof in the landlord's name (p 0.3), and the date a document will be ready. The narrator proposes `doc_apply`, and the engine checks what the document requires and whether a flaw bites. Either a query arrives from the office (a surprise document, a name mismatch), or the email announcing the issue does, on a date rolled from the document's range plus friction. Gates: SPICe+ needs a DSC and a DIN; a B2B invoice needs a current account, and procurement needs a GSTIN; a payments phase needs gateway approval.
-- **Money:** the Bank app, a 3-minute check unless money is pinned. It shows the balance, money in and out over the last 30 days, and, when out exceeds in, "At that rate, about {n} months". That is runway as arithmetic, not advice. SMS show amounts, never the balance.
+- **Documents** (kept, decided by Raman on 2026-09-24; the Documents app, §7.3): a folder that starts with PAN, Aadhaar and address proof. DSC, DIN, incorporation certificate, GSTIN, current account, Udyam, trademark, domain and gateway approval appear once applied for. Shown: each document's state (applied, issued or rejected), its dates, and any rejection reason. Hidden: flaws, such as PAN and Aadhaar names that differ (p 0.15) or address proof in the landlord's name (p 0.3), and the date a document will be ready. The narrator proposes `doc_apply`, and the engine checks what the document requires and whether a flaw bites. Either a query arrives from the office (a surprise document, a name mismatch), or the email announcing the issue does, on a date rolled from the document's range plus friction. Gates: SPICe+ needs a DSC and a DIN; a B2B invoice needs a current account, and procurement needs a GSTIN; a payments phase needs gateway approval.
+- **Money:** the Bank app, a 3-minute check unless money is pinned. Pinning money is putting the Money widget on home (§7.2). It shows the balance, money in and out over the last 30 days, and, when out exceeds in, "At that rate, about {n} months". That is runway as arithmetic, not advice. SMS show amounts, never the balance.
 - **The ledger (Papers, Please).** At dawn, the day just gone gets a card: hours slept, work by phase, money in and out (amounts the SMS already showed), who the founder saw, and what they missed that they could have seen (missed calls, expired asks). No score, and no totals across days.
 - **People (Suzerain's dossier):** Faces come from a seeded hash of the id: face shape, six skin tones, hair, glasses, beard, bindi, age lines, plus an archetype's `look`. Each person shows name, relation, what the player said about them, what they have asked, and the thread's ledger. Disposition is never shown.
 - **Followers and waitlist,** as in §5.4.
 
 ## 7. The screen
 
-### 7.1 Shared by every direction
-- **HUD:** the day, weekday and time, and Pause. The portrait, the bar and cups. Busy or asleep.
-- **The day and the storyline.** Today's hours show where time went, with pins where things arrived, and ahead of now what is known to be coming: accepted meetings, deadlines the founder has seen, the last day at the office, a vendor's promised date, the 1st, GST dates. Past days thin into the storyline. It carries chapter marks set after the fact when the engine's `chapterFor` changes (Ideation, Building, Zero to one), and job marks (Resigned, Last day). All three directions carry this: as the calendar wall in A, and as the ledger rail in B.
-- **Apps: no chat.** Each app is our glyph with its name and an unread badge. An opened app is a list of threads, each with a face, the name, its latest line, and a due chip plus a draining ring once a seen deadline is near. A thread opens as a card: the latest message in full, set like a letter, its buttons, and below it the thread's ledger, one line per exchange ("Thu 8:35 · You replied: 'after I see the demo'"), showing the last three. There are no bubbles, no text field and no typing dots. Reply…, Post… and Message… all open the one own-words sheet.
-- **Also on every screen:** banners for a ringing call and for a visitor at the door, with rings that drain in real seconds; the Papers tray (grind, and things with no sender, yellowing with age); Work (a phase, Build or Test, a length, Now or At); and the sheets Phases, People, Documents, Bank, Search, with plugin tools as apps. The own-words sheet (In your own words · About · Give it · Go) opens from Reply…, Post…, Message… or the day; there is no always-open input.
-- **App glyphs** are our own, never logos. Channel tokens: `--wa #2f7a55`, `--in #2c5b8c`, `--ig #9c3f6c`, `--x var(--ink)`, `--mail #8a6a12`, `--call var(--accent)`, each lighter in dark mode.
-- **The references:** Citizen Sleeper: energy as the resource that shrinks with the founder's condition, a die mark on any stamp the engine rolled (odds are never shown), portraits, and rings as progress clocks. Cultist Simulator: draining rings, papers that yellow, and expired things that turn over. Papers, Please: forms, the folder, and the ledger at dawn. Pentiment: the strip as time spent, with typography as the art. Suzerain: people who each want something, whose consequences land later, and the dossier. 80 Days: the days ahead read as an itinerary.
+**Decided (Raman, 2026-09-24).** One light screen replaces the three directions (the Desk, the Cards, the Day Strip), which git keeps (`git show 98ba3ef:docs/GAME_SCREEN.md`). In his words: "Screen is way too heavy — keep apps in their own section: click on it, you see a drawer and choose which to open, and it shows the screen of that app. List of todos prepared — basically a whiteboard, but you have to add items to it. Widget style — allow them to choose what they want to see there." Then: "Energy bar and time at the top always."
 
-### 7.2 Three directions (Raman picks)
-**A. The Desk (Papers, Please).** A desk under a window. Every interrupt is an object on it.
-```
-│ Day 12 · Thu 2:40 pm                        Pause │
-│ [window: light by hour] [calendar wall = storyline + days ahead] [door: knock knock]
-│ [whiteboard: Login ███▌ Orders ▌ Payments]        │  phases as lanes
-│ [laptop: mail · search · pad]  papers ▤▤▤ (forms) │  pad = the own-words sheet
-│ mug ×1   lamp = sleep   folder = docs             │
-│ (face) ▬▬▬▬▭   phone WA 3 · in 1 · X 5  (((       │  the phone buzzes across the desk
-│ tape: 2:12 pm Ravi says he will "see"             │  today's stamps on receipt tape
-```
-**For:** it reads as a game at once, and the pressure is literal: the pile gets taller and the phone walks across the desk. **Against:** it is cramped at 360 px, the phone must open apps as lists and letters (§7.1), not chat, and the timeline is pushed to the wall. **Build:** about 10–12 UI days, as SVG with HTML buttons.
+The screen is the founder's phone, in four parts: a top bar that never leaves, a home of widgets the player chose, an apps drawer where each app opens as its own screen, and a dock for the founder's own verbs. Widgets and apps are the founder's tools. The world arrives through them as badges, banners and pins, never as a chat feed. There is no feed, no chat box and no chat bubble anywhere, apps included.
 
-**B. The Table of Cards (Cultist Simulator).** Every message, call, visitor, paper, phase and lead is a card with a draining ring. The verbs sit in a row.
-```
-│ Day 12 · Thu 2:40 pm ━━━━━━━╸──             Pause │
-│ [you ▬▬▬▭] [WORK] [COFFEE ×1] [SLEEP] [SEARCH]    │  drop a card on a verb, or tap then tap
-│ ┌WA · Amma ──◕┐ ┌CALL · Ravi ◔┐ ┌MAIL ×4┐         │  ring = time left
-│ │"Coming for  │ │ Pick up     │ └───────┘         │
-│ │ Sunday?"    │ └─────────────┘  ┌PHASE Orders ▓▓░┐
-│ ledger rail: D9 ▤ D10 ▤ D11 ▤ · ahead: Fri demo ◇ │  expired cards turn over into Gone ▤
-```
-**For:** the strongest pressure, and neglect visibly rots. **Against:** the weakest timeline, drag is fiddly, and a phone gets cramped past about 8 cards. **Build:** about 8–10 UI days.
+### 7.1 The top bar, on every screen
+- **Always there.** Over home, an open app, the drawer, a sheet or a banner, the top bar stays pinned at the top. It never scrolls away or collapses. It holds three things:
+  - **Time:** `Day 12 · Thu · 9:10 pm`, running in real time.
+  - **Energy:** the portrait, then the bar with its end-stop tick (§3.6). There is no number and never red, and screen readers hear the band. Under the bar is the state line: `busy until 10:10 pm` with a burn bar, `running late`, or `asleep · alarm 6:45 am`, then `{n} cups today` once there is a cup. While idle with no cups the line is empty, but it keeps its height so nothing jumps.
+  - **Pause.** While paused the state line reads `Paused · Day 12, 9:10 pm`, and the clock and the bar hold still.
+- At 360 px it takes two rows: the face, bar, time and Pause, then the state line. On desktop it is one row.
 
-**C. The Day Strip (Citizen Sleeper and Pentiment).** The day is an inked strip of hours with a burning now-line. The player places work on it, and the world drops pins onto it. Past days stack above it as thinner strips: the storyline.
-```
-│ (face) ▬▬▬▭▭ cups 1         Thu · Day 12 · 9:10 pm   Pause │
-│ ── Building ───────── D9 ▁▂▁  D10 ▁▃▂  D11 ▂▁▃ (thin)       │  chapter mark, set after the fact
-│ 06 ┆▒▒ slept 6 h ▒▒                                         │
-│ 07 ┆█ "sketch the checkout screens" 1 h ▣ Three screens…    │  her words, then the stamp
-│ 10 ┆░░ office ░░░░░░░░ ◆WA ◆in ◆call missed                  │  pins where things arrived
-│ 21 ┼━━━━━━━━ now ━━ ▓▓ Test Sign-in · 2 h ▓▓                │  a work block burning
-│ Fri ┆ 7 pm ◇ Demo at Pixelcraft   Sat ┆ 6 pm ◇ Invoice #3 due │  what she knows is ahead
-│ door: Papa ◔                              call Rohan (((    │  banners with draining rings
-│ WA 3 · Mail 2 · in 1 · IG 1 · X · Search · Bank ····        │
-│ Work · Papers 4 · Phases · People · Docs                    │
-```
-**For:** it is the only direction where the timeline, and choosing when and for how long, are the interface itself. Neglect shows as gaps and unopened pins, and vertical time suits a phone. It is the cheapest (about 6–8 UI days) and the most accessible, since the strip is also an `<ol>` in time order. **Against:** it can read as a calendar app unless the ink, the portrait and the stamps carry it.
+### 7.2 Home: widgets the player chooses
+**Home** is what sits under the top bar when no app is open: a column of widgets, or two columns on desktop. A widget shows only what the founder already knows. Tapping one opens its full view as a screen, the way an app opens, and `Back` returns home.
 
-**Recommendation: C,** with A's knock and buzzing call as physical banners and B's draining ring on every ask with a deadline. **Raman picks.** Nothing in §3–§6 depends on which direction wins, and none of them uses three.js.
+| Widget | Shows | Tap opens |
+|---|---|---|
+| Today | The day as an inked strip of hours with a burning now-line. Blocks show as spent: a move's words and stamp, work, sleep, the office. Pins mark where things arrived, as the app's glyph with no text. Ahead of now is what is known to be coming. At dawn the day thins into Storyline. | the full day |
+| Whiteboard | The player's own list (§7.4) | the whiteboard, to write on |
+| Ahead | The next five things the founder knows are coming: deadlines they have read, meetings they accepted, the last day at the office, a vendor's promised date, the 1st, GST dates. A seen deadline that is near drains a ring. | Calendar |
+| Money | The balance, money in and out over 30 days, and `At that rate, about {n} months` (§6) | Bank, free while the widget is on home |
+| Phases | One lane per phase (§5.1): its owner, the vendor's claim or the done hours the founder may see, and any promised date | the Phases sheet, where revising costs 10 min |
+| People | Faces of the people with something open, latest first | the dossier (§6) |
+| Documents | One line per document: its state and date | Documents |
+| Storyline | Past days as thin strips with chapter and job marks, and each dawn's ledger card | the week and run zooms, with phase lanes under the strips |
+| a plugin's | A plugin tool's panel, small, through the same sanitiser as tool panels | that plugin's app |
+
+- **Money is the pin.** Adding the Money widget pins money, and removing it unpins money. Without it, seeing the balance takes the Bank app's 3-minute check, as before. Money is never in the default set: whether to keep money in view is the player's call.
+- **The picker.** `Edit home` sits at the end of the column. It lists every widget with `Add` or `Remove`, and the chosen widgets in order, each with a drag handle and with `Up` and `Down` for keyboards and screen readers. `Done` closes it. Arranging home is the player's act, not the founder's, so it costs no in-game time.
+- **First run:** Today, Whiteboard and Phases, in that order. Nothing is ever added to home for the player.
+- **Stored** per run in `RunRecord.Home`, beside plugin state and outside `engine.Run`. The one exception is the money pin, which stays the engine's (`pin`, as today). `// ponytail: per run; carry the layout into a new run if players ask`
+
+### 7.3 Apps: a launcher, a drawer, one app at a time
+- **The launcher.** `Apps` in the dock carries the total unread count. Tapping it opens the drawer: a grid of app glyphs, each with its name and unread badge. Opening the drawer is free, and it shows only badges. Choosing an app opens that app's own screen under the top bar, at the app's check cost (§3.3), and `Back` returns home. On desktop the app opens in the right pane beside home.
+
+| App | What is in it | Acting there |
+|---|---|---|
+| Mail, WhatsApp | threads (§4.2) | `Write…`, `Message…` |
+| LinkedIn, Instagram, X | threads under a feed with `More` (the doomscroll roll, §3.3), and followers | `Post…`, `Message…` |
+| Messages | SMS: OTPs, debits and credits, salary, `Payment failed` | – |
+| Phone | calls in and out, and missed calls, with faces | calling someone is a move |
+| Bank | the balance and 30 days of money in and out (§6) | – |
+| Search | §5.6 | each query and read costs its minutes |
+| Documents | the folder (§6), and the Papers tray: grind forms and things with no sender, yellowing with age | `Let it go` on a paper |
+| Calendar | accepted meetings, deadlines the founder has read, reminders, planned blocks | `Unplan` on a block |
+| plugin apps | the notepad and any other plugin tool, as tool panels are today | the plugin's |
+
+- **Costs to open** (§3.3): Messages, Phone, Calendar and Documents 1 min. WhatsApp 3. Bank 3, or 0 while money is pinned. Mail 5. LinkedIn, Instagram and X 8. Search and plugin apps are free to open. An app whose segment weight is below 0.3 stays out of the drawer until something arrives there (§4.2).
+- **An app's screen.** A messenger opens as a thread list. Each thread shows a face, the name, its latest line, and a due chip that drains a ring once a seen deadline is near. A thread opens as a card:
+  - the latest message in full, set like a letter;
+  - its buttons: `Accept · about {n} min`, `Decline` and `Reply…` on an ask, `Reply…` alone on a person's open message, and none from a labelled sender;
+  - `Add to whiteboard`;
+  - below, the thread's ledger: one line per exchange, the last three ("Thu 8:35 · You replied: 'after I see the demo'").
+
+  There are no bubbles, no text field and no typing dots. `Reply…`, `Post…`, `Message…` and `Write…` open the own-words sheet with the thread or the app attached.
+- **Glyphs** are our own, never logos. Channel tokens: `--wa #2f7a55`, `--in #2c5b8c`, `--ig #9c3f6c`, `--x var(--ink)`, `--mail #8a6a12`, `--call var(--accent)`, each lighter in dark mode.
+
+### 7.4 The whiteboard
+- **The player writes it.** The engine, the narrator and plugins never add to it. No ask, deadline, reminder or missed thing appears on it by itself. The engine keeps its own account in the inbox (§4): asks, deadlines and what was ignored, whatever the whiteboard says or leaves out.
+- **Writing.** The player types a line, or taps `Add to whiteboard` on a thread card or a paper. That puts the item's line in an edit box: `{sender} · {subject}`, plus its due if one was stated and read. The player keeps it or changes it, then taps `Add`. An item added from a thread keeps a link to it, so tapping the item opens that thread at the app's usual cost.
+- **Ticking** an item off, unticking it, editing, reordering and wiping are the player's own bookkeeping. They cost no time, close no ask and change nothing in the world. The narrator never sees the whiteboard.
+- **Empty is blank.** There is no placeholder text and no example line (§8, rule 1).
+- **Stored** in `RunRecord.Board`, beside plugin state, as the player's words verbatim. It is player state, the way the notepad's blob is, and never an engine todo. It holds at most 50 lines of 140 characters. The notepad stays a plugin app for longer notes.
+
+### 7.5 Where the actions live
+- **The dock** sits under the thumb on every screen: `Apps` with the unread count, `Work`, `Own words`, `Coffee`, and `Sleep`, which reads `Get up` while asleep.
+- **Own words** opens the own-words sheet over whatever is showing: `In your own words` · `About` · `Give it` · `Go`. Opened from a thread card or inside an app, it arrives with About and the app already attached. There is no always-open input. On `Go` the sheet closes, and the top bar shows the founder busy.
+- **Work** opens the Work picker: a phase, Build or Test, a length, and Now or At. Planned blocks show on Today and in Calendar.
+- **Coffee** is one tap and works while busy. **Sleep** opens the wake-time input, and is refused while busy.
+- **Banners** drop from under the top bar over any screen, home or app:
+  - a ringing call: `{name} calling` · `Pick up` · `Decline`, with its ring draining in real seconds;
+  - a visitor: `{name} is at the door` · `Accept · about {n} min` · `Decline` · `Reply…`;
+  - a meeting away from home: `{what} · now` · `Go · about {n} min`.
+
+  These stay until answered or until the ring runs out. A message's arrival shows a short banner naming only the app and the sender, and a reminder's banner shows its own line. Both then leave their badge on Apps. Tapping a message banner opens that app, at its cost.
+- **The stamp.** When a move or a work session lands, its stamp card shows over the current screen: the headline, prose revealed at reading pace, the chips, and the die mark when the engine rolled. Closing it leaves the block on Today. "While you were away" and "While you slept" use the same card, listing arrivals by time, sender and app, without their text.
+
+### 7.6 Sketches
+Mobile, 360 px. Home at 9:10 pm in §2:
+```
+│ (◔) ▬▬▬▬▬▭▭▭╎      Day 12 · Thu · 9:10 pm   Pause │  face, bar and its end-stop, time
+│ busy until 11:10 pm ━╸─────── · 1 cup today     │  the state line
+├─────────────────────────────────────────────────┤
+│ Today                                           │
+│ 06 ▒▒ slept 6 h                                 │
+│ 07 █ "sketch the checkout screens" ▣ Three…     │
+│ 10 ░░ office ░░░░ ◆WA ◆in ◆call                 │  pins: the glyph only
+│ 20 █ dinner with Papa                           │
+│ 21 ━━ now ━ ▓▓ Test Sign-in · 2 h ▓▓            │
+│ Fri 7 pm ◇ Demo at Pixelcraft                   │  ahead of now
+├─────────────────────────────────────────────────┤
+│ Whiteboard                                      │
+│ ☐ Invoice #3: pay after the demo                │  her words
+│ ☐ call Amma                                     │
+│ ☑ ₹1,800 to flatmate                            │  ticked, and the ask is still open
+├─────────────────────────────────────────────────┤
+│ Phases                                          │
+│ Sign-in  Pixelcraft says 100% · demo Fri        │
+│ Orders   about 20 h                             │
+│                   Edit home                     │
+├─────────────────────────────────────────────────┤
+│ Apps ⁴ │ Work │ Own words │ Coffee │ Sleep       │  the dock
+```
+The drawer, over home:
+```
+│ Apps                                     Close │
+│ Mail ¹      WhatsApp    LinkedIn ¹  Instagram ¹ │
+│ X           Messages ¹  Phone       Bank        │
+│ Search      Documents   Calendar    Notepad     │
+```
+An app, at 8:30 am in §2 (Mail, after its 5 minutes):
+```
+│ (◕) ▬▬▬▬▬▬▬▭╎      Day 12 · Thu · 8:35 am   Pause │
+│                                                 │  the state line, empty while idle
+├─────────────────────────────────────────────────┤
+│ ‹ Home                  Mail                    │
+│ (R) Rohan · Invoice #3: Sign-in      ◔ Sat 6 pm │  the thread list
+│ (R) Rohan · Sign-in is ready                    │
+├─────────────────────────────────────────────────┤
+│ Rohan · Pixelcraft · Thu 8:20 am                │  the thread card, set like a letter
+│ PFA invoice for ₹40,000. Kindly process by      │
+│ Sat 6 pm.                                       │
+│ Can you release ₹40,000?                        │
+│ [Accept · about 5 min]  [Decline]  [Reply…]     │
+│ Add to whiteboard                               │
+│ Tue 4:10 pm · Rohan: Sign-in 60% done           │  the thread's ledger
+├─────────────────────────────────────────────────┤
+│ Apps ¹ │ Work │ Own words │ Coffee │ Sleep       │
+```
+A banner, at 8:00 pm, over whatever is open:
+```
+│ (◔) ▬▬▬▬▭▭▭▭╎      Day 12 · Thu · 8:00 pm   Pause │
+│ ┌ (P) Papa is at the door  ◕ ─────────────────┐ │  drains over 60 real seconds
+│ │ Accept · about 45 min    Decline    Reply…  │ │
+│ └─────────────────────────────────────────────┘ │
+```
+Desktop: home on the left and the open app on the right. Banners and the stamp card drop over the right pane.
+```
+│ (◔) ▬▬▬▬▬▭▭▭╎ busy until 11:10 pm ━╸──── · 1 cup today         Day 12 · Thu · 9:10 pm   Pause │
+├───────────────────────────────────────────┬────────────────────────────────────────────────┤
+│ Today                                     │ ‹ WhatsApp                                     │
+│ 07 █ "sketch the checkout…" ▣ Three…      │ (A) Amma · call me when free                   │
+│ 20 █ dinner with Papa                     │ (F) Flatmate · Electricity share   ◔ Sat       │
+│ 21 ━━ now ━ ▓▓ Test Sign-in · 2 h ▓▓      │ (C) College gang · …                           │
+│ Fri 7 pm ◇ Demo at Pixelcraft             │────────────────────────────────────────────────│
+│ Whiteboard           │ Phases             │ Flatmate · Thu 11:40 am                        │
+│ ☐ Invoice #3: pay…   │ Sign-in says 100%  │ Electricity share ₹1,800 by Sat?               │
+│ ☐ call Amma          │ Orders about 20 h  │ [Accept · about 2 min]  [Decline]  [Reply…]    │
+│ Edit home                                 │ Add to whiteboard                              │
+│ Apps ⁴ │ Work │ Own words │ Coffee │ Sleep │                                                │
+```
+
+### 7.7 The references
+Citizen Sleeper: the bar that shrinks with the founder's condition, the die mark on any stamp the engine rolled (odds are never shown), portraits, and rings as progress clocks. Cultist Simulator: draining rings, papers that yellow, and expired things that turn over. Papers, Please: forms on the Papers tray, the Documents folder, and the ledger card at dawn. Pentiment: Today as time spent, with typography as the art. Suzerain: people who each want something, whose consequences land later, and the dossier. 80 Days: Ahead read as an itinerary. None of it uses three.js.
 
 ## 8. Copy rules and key strings
 1. Never tell the player what to do: no example actions, and none of "try", "you should", "consider" or "don't forget". The only questions on screen come from people in the world.
@@ -323,11 +435,13 @@ An app whose segment weight is below 0.3 stays off the phone until something arr
 
 | Where | Strings |
 |---|---|
-| HUD | `Day {n} · {Thu} · {9:10 pm}` · `Pause` / `Resume` · `Paused · Day {n}, {time}` |
+| Top bar | `Day {n} · {Thu} · {9:10 pm}` · `Pause` / `Resume` · `Paused · Day {n}, {time}` |
+| Home | `Edit home` · `Add` · `Remove` · `Up` · `Down` · `Done` · `Back` · `Today` · `Whiteboard` · `Ahead` · `Money` · `Phases` · `People` · `Documents` · `Storyline` |
+| Whiteboard | `Add to whiteboard` · `Add` · `Edit` · `Wipe` (an empty whiteboard shows no text at all) |
 | Body | `Energy` (screen reader: `full`, `most`, `half`, `low`, `empty`) · `{n} cups today` · `busy until {time}` · `running late` · `asleep · alarm {time}` · `Coffee` · `Sleep` · `Wake at` · `Get up` |
-| Doing | `In your own words` · `About` · `Give it` · `15 min` … `4 h` · `As long as it takes` · `Go` · `Work` · `Build` · `Test` · `Now` · `At` · `didn't happen` |
+| Doing | `Own words` · `In your own words` · `About` · `Give it` · `15 min` … `4 h` · `As long as it takes` · `Go` · `Work` · `Build` · `Test` · `Now` · `At` · `didn't happen` |
 | People | `Accept · about {n} min` · `Decline` · `Reply…` · `due {Sat 6 pm}` · `{name} calling` · `Pick up` · `Missed call` · `{name} is at the door` · `{name} came by.` · `Go · about {n} min` · `Seen` |
-| Apps | `WhatsApp` · `Email` · `LinkedIn` · `Instagram` · `X` · `Messages` · `Bank` · `Post…` · `Message…` · `Write…` · `More` · `Payment failed: insufficient balance` |
+| Apps | `Apps` · `Close` · `Mail` · `WhatsApp` · `LinkedIn` · `Instagram` · `X` · `Messages` · `Phone` · `Bank` · `Search` · `Documents` · `Calendar` · `Unplan` · `Post…` · `Message…` · `Write…` · `More` · `Payment failed: insufficient balance` |
 | Papers | `Papers` · `Let it go` · `by {the 5th}` |
 | Search | `Search` · `{kind} · {where} · {as_of}` · `Read further · {n} min` · `Contact · 5 min` · `Related` |
 | Product | `{phase} · about {n} h` · `{done} of {n} h` · `{vendor} says {p}%` · `Shipped` |
@@ -341,17 +455,17 @@ An app whose segment weight is below 0.3 stays off the phone until something arr
 **CLAUDE.md rule 4**, which also replaces SPEC §1.4's "Every day has limited slots" with "Every day has limited hours and energy":
 > 4. Time and energy are currencies. The day is continuous: every action costs in-game minutes and energy; tiredness, night and caffeine make both dearer, and only sleep recovers fully. The clock runs in real time (default 1 day = 1 real hour) and while the player is away (faked on return, capped at 60 days) unless they paused, and the world does not wait for a move to finish.
 
-**DECISIONS.md entries**, added as each piece is built: watches and slots are dropped; the world no longer holds during a move; a move applies when the model answers, and the founder is then busy, with no breaking off; work sessions run in the engine only and can be planned; the bedtime rule applies when away, and presence is inferred from polls; the day still turns at 6 am; the ask carve-out and its "already between them" rule; one model call in flight per run; runs follow the calendar from their start date; search runs in the engine only, never gives the whole answer, and may be wrong; tolerance is replaced by a daily cup falloff, and caffeine at bedtime reduces the night's credit.
+**DECISIONS.md entries**, added as each piece is built: watches and slots are dropped; the world no longer holds during a move; a move applies when the model answers, and the founder is then busy, with no breaking off; work sessions run in the engine only and can be planned; the bedtime rule applies when away, and presence is inferred from polls; the day still turns at 6 am; the ask carve-out and its "already between them" rule; one model call in flight per run; runs follow the calendar from their start date; search runs in the engine only, never gives the whole answer, and may be wrong; tolerance is replaced by a daily cup falloff, and caffeine at bedtime reduces the night's credit; one light screen (top bar, chosen widgets, an apps drawer) replaces the three directions; the whiteboard is written only by the player and lives outside the engine; the Money widget is the money pin; there is no jumping the clock; absence stays harsh; the documents folder is kept.
 
 CLAUDE.md known gap 1 is replaced by a pointer to this document.
 
 ## 10. Engine changes
-- **Add.** On `Run`: `StartDate`, `AnchorMin`, `CurrentMin`, `Body`, `Busy *Busy`, `Plan []Block`, `Inbox` (was `Todos`), `Product{Outline, Phases, Live, Skill, SkillHours}` (replaces `World.Build`), `Docs map[string]Doc` (if kept), `Job{Status, From, To, LastDay}`, `Followers`, `Heat`, `Read`, and `LastSearch` (hidden kb refs). `NPC` gains `Archetype` and vendor state (rate, paused, left). `Phase{Name, What, EstH, TrueH, DoneH, ClaimPct, Owner, Status /*todo|building|demo|shipped*/, Bugs, Hidden, NeedsDocs, PromisedMin}`. `TrueH` and `Hidden` are hidden. `Status` never reads the true size: `demo` comes only from a vendor's claim, and `shipped` only from the founder. One `Tuning` struct holds every constant (`// ponytail: code constants; a data file if hot tuning is ever needed`).
+- **Add.** On `Run`: `StartDate`, `AnchorMin`, `CurrentMin`, `Body`, `Busy *Busy`, `Plan []Block`, `Inbox` (was `Todos`), `Product{Outline, Phases, Live, Skill, SkillHours}` (replaces `World.Build`), `Docs map[string]Doc`, `Job{Status, From, To, LastDay}`, `Followers`, `Heat`, `Read`, and `LastSearch` (hidden kb refs). `NPC` gains `Archetype` and vendor state (rate, paused, left). `Phase{Name, What, EstH, TrueH, DoneH, ClaimPct, Owner, Status /*todo|building|demo|shipped*/, Bugs, Hidden, NeedsDocs, PromisedMin}`. `TrueH` and `Hidden` are hidden. `Status` never reads the true size: `demo` comes only from a vendor's claim, and `shipped` only from the founder. One `Tuning` struct holds every constant (`// ponytail: code constants; a data file if hot tuning is ever needed`).
 - **Change.** `PendingEvent.DueDay/DueWatch` becomes `DueMin`. For `in_days` it is drawn inside the sender's active hours. It gains `Msg`. `LogEntry.Watch/Cost` becomes `AtMin/Minutes`, and `Kind` becomes `move|work|reply|answer|look|arrival|ledger|chapter|system`. `Rolled` drives the die mark. `resolveWatch` becomes `tick(t)`, and `CatchUp` walks ticks. `dawn()` adds heat, the deal, vendors, the resets, the 1st and the ledger. `Look(w)` becomes opening `bank`. The proposal: `SlotCost` is replaced by `Kind`, `Minutes`, `Strain` and `WorkOn`. `Outcome` gains `Slip` and `Resonance`. The proposal gains `Messages`, `Settle`, `Reach` and `Remind`. A plugin sending any of these is rejected.
-- **Ops.** The model may propose `doc_apply`, `job_set`, `phase_ship`, `todo_close`, `quote_request` and `remind`. Engine-only: `vendor_hire`, `vendor_pause`, `vendor_unpause`, `vendor_leave`, `doc_issue`, `account_frozen`, and `Delta.Var`, which binds a template variable at spawn. If documents are kept, `gstin` becomes `doc_issue gstin`, and the incorporation certificate's issue applies `entity_incorp`.
+- **Ops.** The model may propose `doc_apply`, `job_set`, `phase_ship`, `todo_close`, `quote_request` and `remind`. Engine-only: `vendor_hire`, `vendor_pause`, `vendor_unpause`, `vendor_leave`, `doc_issue`, `account_frozen`, and `Delta.Var`, which binds a template variable at spawn. `gstin` becomes `doc_issue gstin`, and the incorporation certificate's issue applies `entity_incorp`.
 - **Delete.** `SlotsPerDay`, `SlotsLeft`, `CurrentWatch`, `NextFreeWatch`, `StartWatch`, `WatchAt`, `ErrNoFreeWatch`, `watchNames`/`watchHours`, `Result.SlotCost/DayEnded`, `Acting.Watch/Budget/EndsAtMs/Day`, the `inFlight` catch-up guard, `resolveAct`'s day guard, and `World.Build`.
 - **Game service.** The one lock stays. `acting` tracks only the in-flight model call. `seen` is kept beside it. A restart loses an in-flight call with no energy spent, as today. New methods: `Work`, `Plan`, `Answer`, `Reply`, `Open`, `Coffee`, `Sleep`, `Wake`, `Search`, `Read`, `Contact`, `Phases`.
-- **Old runs** (dev data only): `CurrentMin = CurrentDay×1440 + 360×(CurrentWatch+1)` and `AnchorMin = AnchorDay×1440`. A fresh `Body` at E 80. `Todos` become `paper` messages. `StartDate` is the date of `StartedAt`. `Job` is `employed` with office 10 to 7.
+- **Old runs** (dev data only): `CurrentMin = CurrentDay×1440 + 360×(CurrentWatch+1)` and `AnchorMin = AnchorDay×1440`. A fresh `Body` at E 80. `Todos` become `paper` messages, and the whiteboard starts empty. `StartDate` is the date of `StartedAt`. `Job` is `employed` with office 10 to 7.
 - **Plugins** see arrived messages, without the text of unread ones. They may add papers, pending events, NPCs and namespaced metrics, but never a person's message, an ask, time or energy. `TurnPayload.SlotCost` becomes `Minutes`; update PLUGIN_PROTOCOL.md.
 
 ## 11. Content
@@ -367,7 +481,7 @@ Every record carries `provenance`. Rates, reply percentages and ranges start as 
 | `common/archetypes.jsonl` | gains `"active":[7,22]`, `"reply_min":[20,240]`, `"ladder":"family"`, `"look":"…"`, `"vendor":{"kind":"agency","rate_inr_per_h":[1500,3000],"h_per_day":[6,10],"reliability":0.75,"optimism":1.3,"hidden_per_h":0.03,"advance_pct":30}` |
 | `common/hints.jsonl` | `{"id":"hint.pg_company_forum","kind":"forum","title":"Razorpay without a company??","snippet":"tried last year, they asked for a COI and I gave up…","more":"…one reply says PAN worked, another says stuck in review.","truth":"wrong","about":["pg_needs_company"],"links":["lead.ca_koramangala"],"as_of":"2023-04","cost_min":10}` |
 | `common/leads.jsonl` | `{"id":"lead.ca_koramangala","archetype":"ca_incorporator","title":"CA firm, Koramangala","line":"Pvt Ltd registration from ₹6,999*","channel":"whatsapp","first":"ca.first_reply"}` |
-| `common/docs.jsonl` (if kept) | `{"id":"gstin","label":"GST registration certificate","requires":["pan","aadhaar","address_proof"],"process":"gst_registration","days":[3,21],"checks_name":true,"provenance":"real","sources":[…]}` |
+| `common/docs.jsonl` | `{"id":"gstin","label":"GST registration certificate","requires":["pan","aadhaar","address_proof"],"process":"gst_registration","days":[3,21],"checks_name":true,"provenance":"real","sources":[…]}` |
 | risks, friction, scenes | gain an optional `stress` (0–10, default 3). A risk's worst case costs `stress`, its best case half. |
 
 `validate` gains these checks: the lint (§5.6); a `question` needs both `accept` and `decline`; an ask template needs a founder-state gate or a household relation; the channel must be allowed for the role's relation; and every ladder, lead, line and gate a record references must exist.
@@ -391,7 +505,8 @@ Every record carries `provenance`. Rates, reply percentages and ranges start as 
 "ahead": [{"at_min":0,"what":"Demo at Pixelcraft","kind":"meeting"}], "chapters": [{"day":3,"name":"Building"}],
 "phases": [{"id":"p1","name":"Sign-in","est_h":18,"done_h":null,"claim_pct":100,"owner":"Pixelcraft","status":"demo"}],
 "job": {"status":"employed","office":[600,1140],"last_day":null}, "docs": [{"key":"pan","state":"issued","at":0}],
-"followers": {"linkedin":300}, "beats": [{"n":41,"at_min":0,"minutes":120,"kind":"work","headline":"…","rolled":true}]
+"followers": {"linkedin":300}, "home": ["today","whiteboard","phases"],
+"board": [{"id":"w1","text":"Invoice #3: pay after the demo","done":false,"src":"t14"}], "beats": [{"n":41,"at_min":0,"minutes":120,"kind":"work","headline":"…","rolled":true}]
 ```
 - **Left out:** the `text`, `subject`, `ask` and `due` of messages whose app hasn't been opened since they arrived; a call's text before it is picked up; `done_h` on a vendor's phase when the founder is non-technical; and any deadline in `ahead` that the founder hasn't read.
 - **Rounding.** `bar` and `stop` are rounded to 5: exactly what the bar draws, and nothing finer.
@@ -404,37 +519,38 @@ Every record carries `provenance`. Rates, reply percentages and ranges start as 
 | `unplan` | `{id}` | 200 |
 | `reply` | `{id, text}` | 202. Allowed while busy. 409 `thinking` |
 | `answer` | `{id, choice: accept\|decline\|pickup\|go\|let_go}` | 200. 409 if the call stopped ringing or the ask is closed |
-| `open` | `{channel, more?}` | 200. Includes `bank` (replaces `balance`) |
+| `open` | `{channel, more?}` | 200. Includes `bank` (replaces `balance`), `phone`, `calendar` and `docs` |
 | `coffee` | | 200. Allowed while busy. 409 `asleep` |
 | `sleep` | `{until_min, at_min?}` | 409 `busy`; with `at_min` it plans sleep |
 | `wake` | | 409 inside the crash window |
 | `search {q}` · `read {id}` · `contact {id}` | | 200 plus `results` or `page`: `{kind, where, as_of, title, text, cost_min, links}` |
 | `phases` | `{ops:[{op:rename\|move\|drop\|add, id, name, to}]}` | 10 min |
+| `home` | `{widgets:[…]}` | 200. Saves the order. Adding or removing `money` pins or unpins money in the same call. No in-game time |
+| `board` | `{op: add\|edit\|tick\|untick\|move\|remove\|wipe, id?, text?, src?, to?}` | 200. Writes `RunRecord.Board` only: no time, no model call, and `engine.Run` is untouched |
 | `pin` · `pause` · `resume` · `tool` · `exit` | unchanged | `todo` is replaced by `answer … let_go` |
 
 ## 14. Build order
 Every milestone is playable, and `go test ./...` passes before each commit. Tests use the fake model with a call counter, a fixed seed and an injected `Now`; the numbers come from the simulation.
 
 1. **Minutes, a body and a job.** The minute clock, ticks, `seen`, `Body`, sleep, coffee, the crash, the bedtime rule, `Job` and office hours, the kinds and their costs, `strain`, slips, applying on answer, `TIME` and `BODY`, the fake model's `kind` and `minutes`, the deletions and the migration. Todos stay as they are.
-   - UI: the Four Watches board is converted, not dropped. Its run line becomes the storyline, and its four watch boxes become one day strip listing blocks by time. The HUD gets the clock, the bar with its end-stop, the busy bar, Coffee and Sleep.
+   - UI: the top bar on every screen (the day and time, the bar with its end-stop, busy or asleep, cups, Pause), and a minimal home in a fixed order. The Four Watches board is converted, not dropped: its run line becomes the Storyline widget, and its four watch boxes become the Today widget, listing blocks by time. The dock has Own words, Coffee and Sleep. Todos keep their current place until milestone 2.
    - Tests: four cups at E 20 give 15, 13.5, 12.15 and 10.93. E 40 at 11 pm after 16 h awake, then 8 h asleep: with C 0 the founder wakes at 100, with C 87 (a 10 pm cup) at 94. A move with fresh 60 and "Give it 60" takes 60 min either way, but costs 5 energy at E 90 and 9.3 at E 20, where the prompt's budget is 42 fresh minutes. `strain` +50 costs 8 more and −50 gives back 4; a plugin's `minutes` is rejected. 30 idle minutes at E 0 end in a sleep with `NoWakeUntil` set and the run still active, and `act` inside that window gives 409 `asleep`. A 3-day pause leaves the body and `MinuteAt` unchanged. Away for 3 days from 7 pm after a 7 am wake: each night runs 11 pm to 7 am, and at 7 am on day 3 E is 100 and `DebtMin` 0. Over 200 seeds the slip branch is picked 75 ± 7% of the time at E 0 and 50 ± 7% at E 90. An own-words move is applied before `UntilMin`, and an arrival due mid-move shows while the founder is busy.
 2. **People who ask.** `Inbox` and its migration, channels, opening apps, read receipts, asks (templated and the model's), Reply… with a delayed answer, calls, walk-ins, meetings, reminders, expiry, the family, manager and household ladders, the dawn deal and heat, active hours, the 1st (salary and obligations), and the ledger card.
-   - UI: the app row, the app sheet (thread list and thread card, no chat), call and door banners with rings, reminders, "While you were away", and ahead-of-now items on the strip.
-   - Tests: Amma's unanswered WhatsApp becomes a call (missed while away) and then a walk-in on the ladder's schedule, with one `MissedThing` per expiry, and answering the walk-in closes the thread. The flatmate's ₹1,800 Accept makes zero model calls and rolls the same branch on replay; with ₹1,000 in the bank no delta applies, a "Payment failed" SMS arrives and the ask stays open. With the player present a call rings for its converted minutes, then is missed; away, it is missed at its minute. A walk-in during sleep arrives at the wake minute. The model's asks are rejected from a stranger nobody contacted, with a branch missing, or on LinkedIn from a parent; a CA this action called may ask. A Reply… settles nothing unless the model says so, and the answer lands no sooner than `reply_min`. A seen deadline gets its 9 pm and 60-min reminders; an unread one gets none. Over 60 seeded days no person's message arrives outside their active hours, storm days average more than 2× the ambient arrivals of calm days, and every day with an eligible caller and visitor has a call and a walk-in. GET carries no unread text, ask or due, and no rung, template, `Blocking` or heat.
-3. **The screen Raman picked, at parity.** The chosen direction on the milestone-2 API, with chapter marks, days ahead, the die mark, the dossier, plugin tools as apps, exit and the end screen, and keyboard, screen-reader and reduced-motion passes. Then delete `run.html` and its routes, and update CLAUDE.md (rules 1 and 4, gap 1), SPEC §1.4 and PLUGIN_PROTOCOL.md.
+   - UI: the Apps launcher and the drawer with unread badges, and each app's own screen: thread list and thread card (no chat) for the messengers, plus Messages, Phone, Calendar, and Documents with the Papers tray. Call, door and meeting banners with rings, reminders, the stamp card, "While you were away", ahead-of-now items on Today, and the Whiteboard widget with `Add to whiteboard` (the `board` route).
+   - Tests: Amma's unanswered WhatsApp becomes a call (missed while away) and then a walk-in on the ladder's schedule, with one `MissedThing` per expiry, and answering the walk-in closes the thread. The flatmate's ₹1,800 Accept makes zero model calls and rolls the same branch on replay; with ₹1,000 in the bank no delta applies, a "Payment failed" SMS arrives and the ask stays open. With the player present a call rings for its converted minutes, then is missed; away, it is missed at its minute. A walk-in during sleep arrives at the wake minute. The model's asks are rejected from a stranger nobody contacted, with a branch missing, or on LinkedIn from a parent; a CA this action called may ask. A Reply… settles nothing unless the model says so, and the answer lands no sooner than `reply_min`. A seen deadline gets its 9 pm and 60-min reminders; an unread one gets none. Over 60 seeded days no person's message arrives outside their active hours, storm days average more than 2× the ambient arrivals of calm days, and every day with an eligible caller and visitor has a call and a walk-in. GET carries no unread text, ask or due, and no rung, template, `Blocking` or heat. Adding, ticking and wiping whiteboard lines leaves `engine.Run` byte-identical and makes no model call. Over 60 seeded days, with the fake model and a plugin proposing to-dos, the whiteboard stays empty.
+3. **The widget picker, at parity.** `Edit home` (add, remove, reorder, with `Up` and `Down`) and the `home` route. The remaining widgets: Ahead, Money, People, Documents, Storyline with chapter marks, and plugin widgets. First run gets Today, Whiteboard and Phases. The desktop layout with home and the open app side by side, the die mark, the dossier, plugin tools as apps, exit and the end screen, and keyboard, screen-reader and reduced-motion passes. Then delete `run.html` and its routes, and update CLAUDE.md (rules 1 and 4, gap 1), SPEC §1.4 and PLUGIN_PROTOCOL.md.
+   - Tests: adding the Money widget pins money, so opening Bank costs 0 minutes, and 3 again once the widget is removed. A layout survives a reload and a server restart. A new run starts with the default set and no Money widget.
 4. **The product and the two paths.** Outline to phases, work sessions and planned blocks, testing, skill, shipping, quotes, the agency and the freelancer (progress, claims, demos with invoices, the vendor-payment ladder), the builder's grind, users and the customer ladder, posts, outreach, followers, the waitlist, and hiring a team.
-   - UI: the Work picker, phase lanes, the Papers tray with grind as forms, Post… and Message….
+   - UI: the Work picker, the Phases widget with its lanes and the Phases sheet, grind as forms on the Papers tray, Post… and Message….
    - Tests: the same 4 h Build at M 1 adds 4 h for a technical founder and 1 h for a non-technical one, and after 40 clock hours non-technical skill is 0.45. A vendor progresses with no player action and stops while a blocking ask is open. A non-technical GET shows `claim_pct` and never `done_h`, and no phase status changes when the true size is reached. An ignored invoice escalates on schedule to "work on hold", with progress at 0 and one `MissedThing` per expiry; accepting at any rung pays once, closes the thread and unpauses the vendor. Accepting a quote pays 30% and sets the owner. A planned block starts while the player is away with zero model calls, and one that falls while the founder is asleep shows "didn't happen".
 5. **Search.** Hints, leads, scenes as threads, `Read` in the prompt, and the lint.
-   - UI: the search sheet.
+   - UI: the Search app.
    - Tests: a snippet is at most 140 characters and shows only the low end of a range, and "Read further" never equals the whole claim. No result carries `truth`, a kb id, or a scene's `truth` or `options`, and a wrong result has the same keys as an accurate one. A read appears in the next prompt and known risks are unchanged. `validate` fails a hint containing "better".
-6. **Documents and compliance dates.** The folder and its gates (or the flags, per §15), GST dates and late fees, and the bank KYC ladder with `account_frozen`.
-   - UI: the folder sheet.
+6. **Documents and compliance dates.** The folder and its gates, GST dates and late fees, and the bank KYC ladder with `account_frozen`.
+   - UI: the folder in the Documents app, and the Documents widget.
    - Tests: a name-mismatch flaw brings an office query, the late fee accrues per day, and a frozen account fails payments until the visit.
 
 ## 15. Open questions for Raman
-1. **Which screen: A (the Desk), B (the Cards) or C (the Day Strip)?** C is recommended, with A's knock and B's rings. Pick from §7.2. If you would rather see them first, each can be mocked up in about a day as a static, scripted version of the 8:20 to 9 am stretch of §2, before milestone 3.
-2. **May the player ever jump the clock?** For example, "sleep through" to the alarm, or "skip to the end" of a work session. As designed, nights and sessions run in real time (an 8 h sleep is 20 real minutes, and a 2 h session is 5), which makes them the natural moments to leave. Jumping keeps an active player busy but lets the run drift ahead of the wall clock.
-3. **Keep the documents folder, or drop it?** Keeping it makes clerks' asks and name mismatches concrete (milestone 6). Dropping it keeps incorporation and the GSTIN as flags.
-4. **How harsh is absence?** As designed, three days away means expired asks, ladders at their last rung, and perhaps a vendor gone. Is that the cost of leaving, or should people's ladders slow down while nobody is playing?
-5. **Should moves in own words be plannable too?** Today only engine-only work and sleep can be planned. Planning "call the CA at 4 pm" would mean one model call per block when the player returns, which is slow on local models.
+Answered on 2026-09-24 and folded in as decisions: the screen (§7), jumping the clock (§3.1), the documents folder (§6), and absence (§4.5).
+
+1. **Should moves in own words be plannable too?** Today only engine-only work and sleep can be planned. Planning "call the CA at 4 pm" would mean one model call per block when the player returns, which is slow on local models.

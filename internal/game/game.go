@@ -31,28 +31,30 @@ type Service struct {
 	NewClient func(cfg llm.Config) llm.Client
 	Now       func() int64 // unix ms; injectable for tests
 
-	// mu guards every load-modify-save the async API makes, and the acting
-	// and dev maps below.
+	// mu guards every load-modify-save the async API makes, and the acting,
+	// dev and seen maps below.
 	// ponytail: one lock for all runs; per-run locks if contention shows.
 	mu     sync.Mutex
 	acting map[string]*Acting
 	dev    map[string]DevInfo
+	// seen is each run's last GET poll (unix ms), in memory only
+	// (docs/GAME_SCREEN.md §3.1 Presence). Any tick more than 60 real
+	// seconds after it is an away tick; after a restart the map is empty, so
+	// every tick is away until the next poll, exactly as specified.
+	seen map[string]int64
 }
 
 // Acting is a move under way: recorded when Act starts, cleared when it
 // lands. An entry with Err == "" means a move is in flight; a failed entry
 // (Err != "") stays until the next Act so the client can restore the words.
-// ponytail: in memory only; a restart loses the move and spends no watch
+// ponytail: in memory only; a restart loses the move and spends no energy
 // (the draft lives in the browser's localStorage).
 type Acting struct {
-	Text     string
-	About    string // the paper's public id ("t7"), or ""
-	Watch    int
-	Day      int // run.CurrentDay when the move started; guards against landing on the wrong day
-	Budget   int // the most watches this move may take (already clamped to what's left in the day)
-	SinceMs  int64
-	EndsAtMs int64
-	Err      string
+	Text    string
+	About   string // the paper's public id ("t7"), or ""
+	GiveMin int64  // the player's "Give it" choice; <= 0 = as long as it takes
+	SinceMs int64
+	Err     string
 }
 
 // DevInfo is the last raw model output and rejections for a run, kept in
@@ -67,8 +69,9 @@ var (
 	ErrEnded         = errors.New("this run has ended")
 	ErrPaused        = errors.New("paused")
 	ErrNotPaused     = errors.New("not paused")
-	ErrInFlight      = errors.New("a move is in flight")
-	ErrNoFreeWatch   = errors.New("no free watch")
+	ErrInFlight      = errors.New("thinking")
+	ErrBusy          = errors.New("busy")
+	ErrAsleep        = errors.New("asleep")
 	ErrNoSuchPaper   = errors.New("no such paper")
 	ErrPaperAttached = errors.New("that paper is attached to the move in flight")
 	ErrStore         = errors.New("store failure")
@@ -80,6 +83,9 @@ func (s *Service) ensureMaps() {
 	}
 	if s.dev == nil {
 		s.dev = map[string]DevInfo{}
+	}
+	if s.seen == nil {
+		s.seen = map[string]int64{}
 	}
 }
 
@@ -195,13 +201,13 @@ type TurnResult struct {
 }
 
 // Turn runs one free-text action for the classic view. It delegates to Act
-// so both views share one lock, one watch rule (StartWatch(WatchAt(now)))
-// and one save path — a run must never be mutated outside the service lock
-// (docs/GAME_SCREEN.md §8) — then blocks until the move lands, since the
-// classic template renders the result synchronously rather than polling.
-func (s *Service) Turn(ctx context.Context, p *store.Player, cfg llm.Config, rec *store.RunRecord, action string) (*TurnResult, error) {
+// so both views share one lock and one save path — a run must never be
+// mutated outside the service lock (docs/GAME_SCREEN.md §3.1) — then blocks
+// until the move lands, since the classic template renders the result
+// synchronously rather than polling. giveMin <= 0 means "as long as it takes".
+func (s *Service) Turn(ctx context.Context, p *store.Player, cfg llm.Config, rec *store.RunRecord, action string, giveMin int64) (*TurnResult, error) {
 	runID := rec.Run.ID
-	if _, err := s.Act(ctx, p, cfg, runID, action, "", 0); err != nil {
+	if _, err := s.Act(ctx, p, cfg, runID, action, "", giveMin); err != nil {
 		return nil, err
 	}
 	for {
@@ -229,6 +235,9 @@ func (s *Service) Turn(ctx context.Context, p *store.Player, cfg llm.Config, rec
 
 // Refresh catches the clock up without taking an action (page load).
 func (s *Service) Refresh(ctx context.Context, rec *store.RunRecord) ([]engine.DayReport, error) {
+	s.mu.Lock()
+	s.ensureMaps()
+	s.mu.Unlock()
 	reports := s.catchUp(ctx, rec)
 	if len(reports) > 0 {
 		if err := s.Store.PutRun(ctx, rec); err != nil {
@@ -239,7 +248,21 @@ func (s *Service) Refresh(ctx context.Context, rec *store.RunRecord) ([]engine.D
 }
 
 func (s *Service) catchUp(ctx context.Context, rec *store.RunRecord) []engine.DayReport {
-	reports := rec.Run.CatchUp(s.now())
+	return s.catchUpSeen(ctx, rec, true)
+}
+
+// catchUpSeen is catchUp with control over whether this call itself counts
+// as the player being at the screen (docs/GAME_SCREEN.md §3.1 Presence).
+// resolveAct calls this with present=false: the model taking its time to
+// answer is not a poll, and must not mark the player seen at the (possibly
+// much later) moment the answer happens to land (finding).
+func (s *Service) catchUpSeen(ctx context.Context, rec *store.RunRecord, present bool) []engine.DayReport {
+	runID := rec.Run.ID
+	now := s.now()
+	reports := rec.Run.CatchUp(now, s.seen[runID])
+	if present {
+		s.seen[runID] = now
+	}
 	for _, rep := range reports {
 		// Only a report that actually crossed into a new day fans out
 		// day_advanced (plugin.go: "once per resolved day"); a report from a
@@ -329,9 +352,9 @@ func chapterFor(run *engine.Run) string {
 
 // ---------- the async API (docs/GAME_SCREEN.md §8) ----------
 
-// withLock loads runID under the service lock, catches up unless a move is
-// in flight (the world holds while a move is under way), runs fn, and saves
-// only if fn returns nil.
+// withLock loads runID under the service lock, catches it up (the world no
+// longer holds while a move is under way: docs/GAME_SCREEN.md §3.1), runs
+// fn, and saves only if fn returns nil.
 func (s *Service) withLock(ctx context.Context, runID string, fn func(rec *store.RunRecord) error) (*store.RunRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -340,9 +363,7 @@ func (s *Service) withLock(ctx context.Context, runID string, fn func(rec *store
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStore, err)
 	}
-	if !s.inFlight(runID) {
-		s.catchUp(ctx, rec)
-	}
+	s.catchUp(ctx, rec)
 	if err := fn(rec); err != nil {
 		return nil, err
 	}
@@ -352,9 +373,9 @@ func (s *Service) withLock(ctx context.Context, runID string, fn func(rec *store
 	return rec, nil
 }
 
-// State catches runID up (unless a move is in flight) for GET /api/run/{id}.
-// Unlike withLock's callers, it only saves when catch-up actually did
-// something, so a bare poll does not rewrite the run every time.
+// State catches runID up for GET /api/run/{id}. Unlike withLock's callers,
+// it only saves when catch-up actually did something, so a bare poll does
+// not rewrite the run every time.
 func (s *Service) State(ctx context.Context, runID string) (*store.RunRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -363,30 +384,25 @@ func (s *Service) State(ctx context.Context, runID string) (*store.RunRecord, er
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStore, err)
 	}
-	if !s.inFlight(runID) {
-		if reports := s.catchUp(ctx, rec); len(reports) > 0 {
-			if err := s.Store.PutRun(ctx, rec); err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrStore, err)
-			}
+	if reports := s.catchUp(ctx, rec); len(reports) > 0 {
+		if err := s.Store.PutRun(ctx, rec); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStore, err)
 		}
 	}
 	return rec, nil
 }
 
 // Act starts a move: the caller gets the run back at once with an "acting"
-// entry recorded, and the model runs in a goroutine so the watch's fuse
-// keeps burning while it works. watches is the player's "give it" choice:
-// 0 = as long as it takes, else the most watches this move may take.
-func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runID, text, about string, watches int) (*store.RunRecord, error) {
+// entry recorded, and the model runs in a goroutine while the clock keeps
+// ticking (the world no longer holds for a move in flight: §3.1). giveMin is
+// the player's "Give it" choice in minutes; <= 0 means "as long as it takes".
+func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runID, text, about string, giveMin int64) (*store.RunRecord, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil, errors.New("say what you do")
 	}
 	if len([]rune(text)) > 2000 {
 		return nil, errors.New("that's too long")
-	}
-	if watches < 0 {
-		return nil, errors.New("bad watches")
 	}
 
 	s.mu.Lock()
@@ -397,10 +413,7 @@ func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runI
 		return nil, fmt.Errorf("%w: %v", ErrStore, err)
 	}
 	run := rec.Run
-	var reports []engine.DayReport
-	if !s.inFlight(runID) {
-		reports = s.catchUp(ctx, rec)
-	}
+	reports := s.catchUp(ctx, rec)
 	switch {
 	case run.Status != "active":
 		s.mu.Unlock()
@@ -411,21 +424,14 @@ func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runI
 	case s.inFlight(runID):
 		s.mu.Unlock()
 		return nil, ErrInFlight
-	}
-	now := s.now()
-	watch := run.WatchAt(now)
-	if run.NextFreeWatch() > watch {
+	case run.Busy != nil:
 		s.mu.Unlock()
-		return nil, ErrNoFreeWatch
+		return nil, ErrBusy
 	}
-	left := 4 - watch
-	if watches > left {
+	now := run.CurrentMin
+	if err := mapBodyErr(run.AutoWake(now)); err != nil {
 		s.mu.Unlock()
-		return nil, errors.New("bad watches")
-	}
-	budget := left
-	if watches > 0 {
-		budget = watches
+		return nil, err
 	}
 	aboutText := ""
 	if about != "" {
@@ -447,12 +453,20 @@ func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runI
 		}
 	}
 	extra := s.pluginContext(ctx, rec)
-	in := llm.TurnInput{Run: run, Action: text, Watch: watch, WatchCap: budget, About: aboutText,
+	move := run.BeginMove(now, giveMin)
+	in := llm.TurnInput{Run: run, Action: text, Move: move, About: aboutText,
 		SinceLast: since, Extra: extra, Chapter: chapterFor(run)}
 
-	dayStart := run.NextDayAtMs(now) - run.TimeScaleMs
-	endsAt := dayStart + int64(watch+1)*run.TimeScaleMs/4
-	s.acting[runID] = &Acting{Text: text, About: about, Watch: watch, Day: run.CurrentDay, Budget: budget, SinceMs: now, EndsAtMs: endsAt}
+	// Record a provisional Busy right away, not just the acting entry: the
+	// world does not hold while the model thinks, so without this a Work or
+	// Sleep taken in that window lands and is then silently overwritten (or
+	// worse, an idle tick crashes the founder) once the real move applies
+	// (finding). Drain 0: no energy is spent for merely waiting.
+	// resolveAct's applyMove replaces this with the landed move's own Busy;
+	// a failed call clears it instead.
+	run.Busy = &engine.Busy{Kind: "move", Text: text, About: aboutText, StartMin: now, UntilMin: now}
+
+	s.acting[runID] = &Acting{Text: text, About: about, GiveMin: giveMin, SinceMs: s.now()}
 	if err := s.Store.PutRun(ctx, rec); err != nil {
 		delete(s.acting, runID)
 		s.mu.Unlock()
@@ -465,8 +479,10 @@ func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runI
 }
 
 // resolveAct is Act's goroutine: it calls the model, then lands the move
-// under the lock. No watch is charged, and the run is left untouched, if the
-// model call fails.
+// under the lock. No energy is spent, and the run is left untouched, if the
+// model call fails. There is no day guard any more: the world does not hold
+// for a move in flight, so it may land on a later day than it started, or
+// even past midnight (§3.4).
 func (s *Service) resolveAct(ctx context.Context, p *store.Player, cfg llm.Config, runID, about string, in llm.TurnInput) {
 	n := &llm.Narrator{C: s.NewClient(cfg), KB: s.KB}
 	prop, raw, err := n.Turn(ctx, in)
@@ -481,6 +497,12 @@ func (s *Service) resolveAct(ctx context.Context, p *store.Player, cfg llm.Confi
 	if err != nil {
 		a.Err = err.Error()
 		s.dev[runID] = DevInfo{Raw: raw}
+		// The provisional Busy Act recorded must not outlive a failed call:
+		// no energy was spent, so the founder must not stay occupied either.
+		if rec, gerr := s.Store.GetRun(ctx, runID); gerr == nil {
+			rec.Run.Busy = nil
+			_ = s.Store.PutRun(ctx, rec)
+		}
 		return
 	}
 	rec, gerr := s.Store.GetRun(ctx, runID)
@@ -489,23 +511,9 @@ func (s *Service) resolveAct(ctx context.Context, p *store.Player, cfg llm.Confi
 		return
 	}
 	run := rec.Run
-	// The world holds while a move is under way (docs/GAME_SCREEN.md §8): no
-	// locked caller advances the day while inFlight is true. If it somehow
-	// did anyway, landing on a day the move never played in would spend a
-	// watch that isn't the one the player watched burn; refuse instead.
-	if run.CurrentDay != a.Day {
-		a.Err = "the day moved on while this move was under way"
-		return
-	}
-	if serr := run.StartWatch(a.Watch); serr != nil {
-		a.Err = serr.Error()
-		return
-	}
-	if prop.SlotCost > a.Budget {
-		prop.SlotCost = a.Budget
-	}
 	prop.Action = in.Action
 	prop.About = in.About // resolved paper text, not its id
+	prop.M, prop.S, prop.GiveMin, prop.StartMin = in.Move.M, in.Move.S, in.Move.GiveMin, in.Move.StartMin
 	res := run.Apply(prop, engine.Source{Kind: "llm"})
 	if about != "" {
 		if idx, ok := engine.TodoIndex(about); ok {
@@ -516,9 +524,11 @@ func (s *Service) resolveAct(ctx context.Context, p *store.Player, cfg llm.Confi
 		log.Printf("run %s: rejected from model: %+v", runID, res.Rejected)
 	}
 	s.learn(ctx, p, run)
-	payload, _ := json.Marshal(plugin.TurnPayload{Action: in.Action, Narration: res.Narration, SlotCost: res.SlotCost})
+	payload, _ := json.Marshal(plugin.TurnPayload{Action: in.Action, Narration: res.Narration, Minutes: res.Minutes})
 	s.fanOutHook(ctx, rec, plugin.HookTurnResolved, payload)
-	s.catchUp(ctx, rec)
+	// present=false: the model answering is not the player polling, however
+	// long it took (finding).
+	s.catchUpSeen(ctx, rec, false)
 	if serr := s.Store.PutRun(ctx, rec); serr != nil {
 		a.Err = serr.Error()
 		return
@@ -550,21 +560,22 @@ func (s *Service) Resume(ctx context.Context, runID string) (*store.RunRecord, e
 	})
 }
 
-// Look is the player deliberately checking the bank: a card in the current
-// watch, stamped with the amount, no model call.
+// Look is the player deliberately checking the bank: a "check", 3 minutes,
+// no model call, allowed even mid-move (§3.4: opening an app is one of the
+// things allowed while busy or while the model is still thinking).
 func (s *Service) Look(ctx context.Context, runID string) (*store.RunRecord, error) {
 	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
 		if rec.Run.Status != "active" {
 			return ErrEnded
 		}
-		if s.inFlight(runID) {
-			return ErrInFlight
-		}
 		if rec.Run.PausedAtMs != 0 {
 			return ErrPaused
 		}
-		if _, err := rec.Run.Look(rec.Run.WatchAt(s.now())); err != nil {
-			return ErrNoFreeWatch
+		if _, err := rec.Run.Look(rec.Run.CurrentMin); err != nil {
+			if errors.Is(err, engine.ErrAsleep) {
+				return ErrAsleep
+			}
+			return err
 		}
 		return nil
 	})
@@ -589,6 +600,99 @@ func (s *Service) LetGo(ctx context.Context, runID, id string) (*store.RunRecord
 		}
 		return nil
 	})
+}
+
+// Work starts a work session (§3.4): no model call, exactly the given
+// length, occupying (busy) the founder for it. Milestone 1 has no
+// Product/Phases yet, so this is a generic block; the phase id §13's `work`
+// route lists is added in milestone 4.
+func (s *Service) Work(ctx context.Context, runID string, minutes int64) (*store.RunRecord, error) {
+	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		if rec.Run.Status != "active" {
+			return ErrEnded
+		}
+		if rec.Run.PausedAtMs != 0 {
+			return ErrPaused
+		}
+		return mapBodyErr(rec.Run.Work(rec.Run.CurrentMin, minutes))
+	})
+}
+
+// Coffee is a cup: 10 minutes, allowed even while busy (§3.5).
+func (s *Service) Coffee(ctx context.Context, runID string) (*store.RunRecord, error) {
+	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		if rec.Run.Status != "active" {
+			return ErrEnded
+		}
+		if rec.Run.PausedAtMs != 0 {
+			return ErrPaused
+		}
+		_, err := rec.Run.Coffee(rec.Run.CurrentMin)
+		return mapBodyErr(err)
+	})
+}
+
+// Sleep puts the founder down until untilMin (an absolute in-game minute the
+// web layer has already worked out from a wall-clock wake time; §3.5).
+func (s *Service) Sleep(ctx context.Context, runID string, untilMin int64) (*store.RunRecord, error) {
+	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		if rec.Run.Status != "active" {
+			return ErrEnded
+		}
+		if rec.Run.PausedAtMs != 0 {
+			return ErrPaused
+		}
+		return mapBodyErr(rec.Run.Sleep(rec.Run.CurrentMin, untilMin))
+	})
+}
+
+// SleepUntilClock puts the founder down until the next occurrence of
+// minuteOfDay (0..1439, midnight-based), resolved against the run's current
+// minute after catch-up has landed, not a stale read taken before it (a
+// native time input only ever gives a clock time, not an absolute in-game
+// minute; finding).
+func (s *Service) SleepUntilClock(ctx context.Context, runID string, minuteOfDay int64) (*store.RunRecord, error) {
+	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		if rec.Run.Status != "active" {
+			return ErrEnded
+		}
+		if rec.Run.PausedAtMs != 0 {
+			return ErrPaused
+		}
+		now := rec.Run.CurrentMin
+		delta := minuteOfDay - engine.MinuteOfDay(now)
+		if delta <= 0 {
+			delta += 1440
+		}
+		return mapBodyErr(rec.Run.Sleep(now, now+delta))
+	})
+}
+
+// WakeUp is "Get up": ends sleep early, refused during a crash's first 240
+// minutes (§3.5).
+func (s *Service) WakeUp(ctx context.Context, runID string) (*store.RunRecord, error) {
+	return s.withLock(ctx, runID, func(rec *store.RunRecord) error {
+		if rec.Run.Status != "active" {
+			return ErrEnded
+		}
+		return mapBodyErr(rec.Run.WakeUp(rec.Run.CurrentMin))
+	})
+}
+
+// mapBodyErr translates the engine's body sentinels to the game package's
+// own (which the web layer's status-code table keys off), and passes
+// anything else (a bad duration, say) through as an ordinary 400.
+func mapBodyErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, engine.ErrBusy):
+		return ErrBusy
+	case errors.Is(err, engine.ErrAsleep):
+		return ErrAsleep
+	default:
+		return err
+	}
 }
 
 // Pin toggles whether money or a metric shows live.

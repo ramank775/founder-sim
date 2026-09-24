@@ -192,9 +192,31 @@ func (s *FileStore) PlayerIDForBridgeToken(ctx context.Context, token string) (s
 func (s *FileStore) GetRun(ctx context.Context, id string) (*RunRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var r RunRecord
-	if err := s.read("runs", id, &r); err != nil {
+	p, err := s.path("runs", id)
+	if err != nil {
 		return nil, err
+	}
+	raw, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r RunRecord
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, err
+	}
+	if r.Run != nil {
+		// A run saved before the minute clock (docs/GAME_SCREEN.md §10, "Old
+		// runs"); the run's own raw object still has the fields Run no
+		// longer declares, nested here under the record's "run" key.
+		var wrapper struct {
+			Run json.RawMessage `json:"run"`
+		}
+		if err := json.Unmarshal(raw, &wrapper); err == nil {
+			r.Run.Migrate(wrapper.Run)
+		}
 	}
 	return &r, nil
 }

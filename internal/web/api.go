@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -30,6 +31,10 @@ func (s *Server) apiRoutes() {
 	m := s.mux
 	m.HandleFunc("GET /api/run/{id}", s.withRunAPI(s.apiState))
 	m.HandleFunc("POST /api/run/{id}/act", s.withRunAPI(s.apiAct))
+	m.HandleFunc("POST /api/run/{id}/work", s.withRunAPI(s.apiWork))
+	m.HandleFunc("POST /api/run/{id}/coffee", s.withRunAPI(s.apiCoffee))
+	m.HandleFunc("POST /api/run/{id}/sleep", s.withRunAPI(s.apiSleep))
+	m.HandleFunc("POST /api/run/{id}/wake", s.withRunAPI(s.apiWake))
 	m.HandleFunc("POST /api/run/{id}/balance", s.withRunAPI(s.apiBalance))
 	m.HandleFunc("POST /api/run/{id}/pin", s.withRunAPI(s.apiPin))
 	m.HandleFunc("POST /api/run/{id}/todo", s.withRunAPI(s.apiTodo))
@@ -97,7 +102,7 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 }
 
 // writeAPIError classifies a game.Service error into the status table in
-// §10: known sentinels get their listed status, a not-found store lookup
+// §13: known sentinels get their listed status, a not-found store lookup
 // is 404, and anything else (validation) is 400.
 func (s *Server) writeAPIError(w http.ResponseWriter, err error) {
 	status := http.StatusBadRequest
@@ -106,7 +111,8 @@ func (s *Server) writeAPIError(w http.ResponseWriter, err error) {
 		errors.Is(err, game.ErrPaused),
 		errors.Is(err, game.ErrNotPaused),
 		errors.Is(err, game.ErrInFlight),
-		errors.Is(err, game.ErrNoFreeWatch),
+		errors.Is(err, game.ErrBusy),
+		errors.Is(err, game.ErrAsleep),
 		errors.Is(err, game.ErrPaperAttached):
 		status = http.StatusConflict
 	case errors.Is(err, game.ErrNoSuchPaper), errors.Is(err, store.ErrNotFound):
@@ -117,13 +123,49 @@ func (s *Server) writeAPIError(w http.ResponseWriter, err error) {
 	writeJSONErr(w, status, err.Error())
 }
 
-// ---------- response shape (§10) ----------
+// ---------- response shape (§13) ----------
 
 type apiClock struct {
-	NowMs       int64 `json:"now_ms"`
-	NextDayAtMs int64 `json:"next_day_at_ms"`
-	TimeScaleMs int64 `json:"time_scale_ms"`
-	Paused      bool  `json:"paused"`
+	NowMs       int64  `json:"now_ms"`
+	NextDayAtMs int64  `json:"next_day_at_ms"`
+	TimeScaleMs int64  `json:"time_scale_ms"`
+	Paused      bool   `json:"paused"`
+	Minute      int64  `json:"minute"` // T: in-game minutes since 6am day 0
+	Date        string `json:"date"`   // calendar date of the current in-game day
+}
+
+// apiBody is the founder's body (§3.6, §13): only the bar, its end-stop, the
+// screen-reader band, the portrait's look and mood, and cups today — never
+// the number energy, caffeine or debt actually are.
+type apiBody struct {
+	Bar         int    `json:"bar"`  // rounded to 5
+	Stop        int    `json:"stop"` // the end-stop, rounded to 5
+	Band        string `json:"band"` // screen reader: full|most|half|low|empty
+	Look        string `json:"look"` // portrait eyes: fresh|steady|tired|exhausted|empty
+	Mood        string `json:"mood"`
+	Cups        int    `json:"cups"`
+	AsleepUntil *int64 `json:"asleep_until"` // in-game minute, or null if awake
+}
+
+// apiJob is the founder's day job (§6, §13). Resigning (job_set) is
+// milestone-later work; milestone 1 always reports "employed".
+type apiJob struct {
+	Status  string   `json:"status"`
+	Office  [2]int64 `json:"office,omitempty"` // [from,to) minute-of-day
+	LastDay *int64   `json:"last_day"`
+}
+
+// apiBusy is what is occupying the founder right now (§13): a model still
+// thinking, a landed move, or a work session. Both a model call in flight
+// (game.Acting) and a landed occupying action (engine.Busy) can produce one;
+// at most one of them is ever non-nil for a run, so there is no ambiguity in
+// picking whichever exists.
+type apiBusy struct {
+	Kind     string `json:"kind"`
+	Text     string `json:"text,omitempty"`
+	UntilMin int64  `json:"until_min,omitempty"`
+	Late     bool   `json:"late,omitempty"`
+	Error    string `json:"error"`
 }
 
 type apiPerson struct {
@@ -142,7 +184,7 @@ type apiPaper struct {
 type apiBeat struct {
 	N        int      `json:"n"`
 	Day      int      `json:"day"`
-	Watch    int      `json:"watch"`
+	AtMin    int64    `json:"at_min"`
 	Kind     string   `json:"kind"`
 	Headline string   `json:"headline,omitempty"`
 	Action   string   `json:"action,omitempty"`
@@ -150,18 +192,9 @@ type apiBeat struct {
 	Setup    string   `json:"setup,omitempty"`
 	Outcome  string   `json:"outcome,omitempty"`
 	Rolled   bool     `json:"rolled,omitempty"`
-	Cost     int      `json:"cost,omitempty"`
+	Minutes  int64    `json:"minutes,omitempty"`
 	Changes  []string `json:"changes,omitempty"`
 	From     string   `json:"from,omitempty"`
-}
-
-type apiActing struct {
-	Text     string `json:"text"`
-	About    string `json:"about,omitempty"`
-	Watch    int    `json:"watch"`
-	SinceMs  int64  `json:"since_ms"`
-	EndsAtMs int64  `json:"ends_at_ms"`
-	Error    string `json:"error"`
 }
 
 type apiTool struct {
@@ -183,24 +216,25 @@ type apiDev struct {
 }
 
 type apiState struct {
-	RunID         string         `json:"run_id"`
-	Status        string         `json:"status"`
-	Idea          string         `json:"idea"`
-	Day           int            `json:"day"`
-	Clock         apiClock       `json:"clock"`
-	NextFreeWatch int            `json:"next_free_watch"`
-	Money         *int64         `json:"money,omitempty"`
-	Pinned        []string       `json:"pinned"`
-	Metrics       map[string]int `json:"metrics"`
-	Users         int            `json:"users"`
-	Entity        engine.Entity  `json:"entity"`
-	People        []apiPerson    `json:"people"`
-	CameUp        []apiPaper     `json:"came_up"`
-	Beats         []apiBeat      `json:"beats"`
-	Next          int            `json:"next"`
-	Acting        *apiActing     `json:"acting"`
-	Tools         []apiTool      `json:"tools"`
-	Exit          *engine.Exit   `json:"exit"`
+	RunID   string         `json:"run_id"`
+	Status  string         `json:"status"`
+	Idea    string         `json:"idea"`
+	Day     int            `json:"day"`
+	Clock   apiClock       `json:"clock"`
+	Body    apiBody        `json:"body"`
+	Job     apiJob         `json:"job"`
+	Money   *int64         `json:"money,omitempty"`
+	Pinned  []string       `json:"pinned"`
+	Metrics map[string]int `json:"metrics"`
+	Users   int            `json:"users"`
+	Entity  engine.Entity  `json:"entity"`
+	People  []apiPerson    `json:"people"`
+	CameUp  []apiPaper     `json:"came_up"`
+	Beats   []apiBeat      `json:"beats"`
+	Next    int            `json:"next"`
+	Busy    *apiBusy       `json:"busy"`
+	Tools   []apiTool      `json:"tools"`
+	Exit    *engine.Exit   `json:"exit"`
 	// A pointer, not a plain slice: encoding/json's omitempty drops a
 	// zero-length slice whether or not it is nil, which would make an exited
 	// run with no discovered risks look pre-exit again (the key must be
@@ -209,9 +243,70 @@ type apiState struct {
 	Dev        *apiDev   `json:"dev,omitempty"`
 }
 
-var beatKind = map[string]string{"narration": "move", "look": "look", "event": "arrival", "system": "system"}
+var beatKind = map[string]string{"narration": "move", "look": "look", "event": "arrival", "system": "system", "work": "work"}
 
 func fromPluginSource(source string) string { return strings.TrimPrefix(source, "plugin:") }
+
+// round5 is the only precision the bar (and its end-stop) ever draws at
+// (§13: "exactly what the bar draws, and nothing finer").
+func round5(x float64) int { return int(math.Round(x/5) * 5) }
+
+// screenReaderBand is what §3.6 says a screen reader hears for the bar: a
+// coarser, separate vocabulary from the portrait's look (engine.Band).
+// Milestone 1 chooses even fifths of the 0-100 bar for the boundaries; the
+// doc names the five labels but not their cutoffs.
+func screenReaderBand(bar int) string {
+	switch {
+	case bar <= 0:
+		return "empty"
+	case bar < 40:
+		return "low"
+	case bar < 60:
+		return "half"
+	case bar < 80:
+		return "most"
+	default:
+		return "full"
+	}
+}
+
+// apiBodyOf turns the hidden Body into the player-facing shape (§3.6, §13):
+// never the raw energy, caffeine or debt.
+func apiBodyOf(run *engine.Run) apiBody {
+	b := run.Body
+	bar := round5(b.Energy)
+	var asleep *int64
+	if b.AsleepUntil != 0 {
+		// An in-game minute, like busy.until_min, not wall-clock ms: the
+		// client already has clock.minute to read it against.
+		u := b.AsleepUntil
+		asleep = &u
+	}
+	return apiBody{
+		Bar: bar, Stop: round5(run.Cap()), Band: screenReaderBand(bar), Look: engine.Band(b.Energy),
+		Mood: engine.Mood(b.StressToday), Cups: b.CupsToday, AsleepUntil: asleep,
+	}
+}
+
+// apiJobOf is the founder's day job (§6, §13). Resigning is later work;
+// milestone 1's Job never leaves "employed".
+func apiJobOf(run *engine.Run) apiJob {
+	j := run.Job
+	return apiJob{Status: j.Status, Office: [2]int64{j.From, j.To}}
+}
+
+// apiBusyOf is what is occupying the founder (§13): a model still thinking
+// takes priority (game.Acting) over a landed occupying action (engine.Busy),
+// though in practice at most one of the two is ever set at a time.
+func apiBusyOf(run *engine.Run, acting *game.Acting) *apiBusy {
+	if acting != nil {
+		return &apiBusy{Kind: "move", Text: acting.Text, Error: acting.Err}
+	}
+	if run.Busy != nil {
+		return &apiBusy{Kind: run.Busy.Kind, Text: run.Busy.Text, UntilMin: run.Busy.UntilMin}
+	}
+	return nil
+}
 
 // setupOf is Text with Outcome trimmed from its end (Apply joins them with a
 // blank line when both are non-empty; older or narration-less entries may
@@ -236,9 +331,9 @@ func beatFromLog(n int, e engine.LogEntry) apiBeat {
 		headline = engine.FirstHeadline(setup) // falls back for entries written before Headline existed
 	}
 	return apiBeat{
-		N: n, Day: e.Day, Watch: e.Watch, Kind: beatKind[e.Kind], Headline: headline,
+		N: n, Day: e.Day, AtMin: e.AtMin, Kind: beatKind[e.Kind], Headline: headline,
 		Action: e.Action, About: e.About, Setup: setup, Outcome: e.Outcome, Rolled: e.Rolled,
-		Cost: e.Cost, Changes: e.Changes, From: fromPluginSource(e.Source),
+		Minutes: e.Minutes, Changes: e.Changes, From: fromPluginSource(e.Source),
 	}
 }
 
@@ -296,12 +391,6 @@ func (s *Server) apiStateBody(rec *store.RunRecord, now int64, acting *game.Acti
 		beats = append(beats, beatFromLog(i, e))
 	}
 
-	var actingOut *apiActing
-	if acting != nil {
-		actingOut = &apiActing{Text: acting.Text, About: acting.About, Watch: acting.Watch,
-			SinceMs: acting.SinceMs, EndsAtMs: acting.EndsAtMs, Error: acting.Err}
-	}
-
 	var devOut *apiDev
 	if s.Dev {
 		rejected := make([]apiRejected, 0, len(dev.Rejected))
@@ -322,10 +411,11 @@ func (s *Server) apiStateBody(rec *store.RunRecord, now int64, acting *game.Acti
 
 	return apiState{
 		RunID: view.RunID, Status: view.Status, Idea: view.Idea, Day: view.Day,
-		Clock:         apiClock{NowMs: now, NextDayAtMs: run.NextDayAtMs(now), TimeScaleMs: run.TimeScaleMs, Paused: run.PausedAtMs != 0},
-		NextFreeWatch: run.NextFreeWatch(), Money: view.Money, Pinned: pinned, Metrics: view.PinnedMetrics,
+		Clock: apiClock{NowMs: now, NextDayAtMs: run.NextDayAtMs(now), TimeScaleMs: run.TimeScaleMs, Paused: run.PausedAtMs != 0,
+			Minute: run.CurrentMin, Date: run.CurrentDate()},
+		Body: apiBodyOf(run), Job: apiJobOf(run), Money: view.Money, Pinned: pinned, Metrics: view.PinnedMetrics,
 		Users: view.Users, Entity: view.Entity, People: people, CameUp: cameUp, Beats: beats, Next: len(view.Log),
-		Acting: actingOut, Tools: s.apiToolSpecs(run), Exit: view.Exit, KnownRisks: knownRisks, Dev: devOut,
+		Busy: apiBusyOf(run, acting), Tools: s.apiToolSpecs(run), Exit: view.Exit, KnownRisks: knownRisks, Dev: devOut,
 	}
 }
 
@@ -360,7 +450,7 @@ func (s *Server) apiState(w http.ResponseWriter, r *http.Request, p *store.Playe
 type actBody struct {
 	Text    string `json:"text"`
 	About   string `json:"about"`
-	Watches int    `json:"watches"`
+	Minutes int64  `json:"minutes"` // the player's "Give it" choice; 0 = as long as it takes
 }
 
 func (s *Server) apiAct(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
@@ -373,12 +463,74 @@ func (s *Server) apiAct(w http.ResponseWriter, r *http.Request, p *store.Player,
 		writeJSONErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	rec, err := s.Game.Act(r.Context(), p, cfg, runID, in.Text, in.About, in.Watches)
+	rec, err := s.Game.Act(r.Context(), p, cfg, runID, in.Text, in.About, in.Minutes)
 	if err != nil {
 		s.writeAPIError(w, err)
 		return
 	}
 	s.writeState(w, http.StatusAccepted, rec, 0)
+}
+
+type workBody struct {
+	Minutes int64 `json:"minutes"`
+}
+
+// apiWork is a work session (§13): engine-only, no model call. Milestone 1
+// has no Product/Phases yet, so there is no phase field until milestone 4.
+func (s *Server) apiWork(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
+	var in workBody
+	if !decodeBody(w, r, &in) {
+		return
+	}
+	rec, err := s.Game.Work(r.Context(), runID, in.Minutes)
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	s.writeState(w, http.StatusOK, rec, 0)
+}
+
+func (s *Server) apiCoffee(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
+	var in struct{}
+	if !decodeBody(w, r, &in) {
+		return
+	}
+	rec, err := s.Game.Coffee(r.Context(), runID)
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	s.writeState(w, http.StatusOK, rec, 0)
+}
+
+type sleepBody struct {
+	UntilMin int64 `json:"until_min"`
+}
+
+func (s *Server) apiSleep(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
+	var in sleepBody
+	if !decodeBody(w, r, &in) {
+		return
+	}
+	rec, err := s.Game.Sleep(r.Context(), runID, in.UntilMin)
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	s.writeState(w, http.StatusOK, rec, 0)
+}
+
+func (s *Server) apiWake(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
+	var in struct{}
+	if !decodeBody(w, r, &in) {
+		return
+	}
+	rec, err := s.Game.WakeUp(r.Context(), runID)
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	s.writeState(w, http.StatusOK, rec, 0)
 }
 
 func (s *Server) apiBalance(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {

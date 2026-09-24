@@ -6,8 +6,10 @@ import (
 )
 
 // Time is faked in v1: no background workers. When the player returns, the
-// engine computes how many in-game days elapsed from wall-clock time and
-// resolves each day in order. The clock keeps running while they are away.
+// engine computes how many in-game minutes elapsed from wall-clock time and
+// walks every 15-minute tick in order (docs/GAME_SCREEN.md §3.1). The clock
+// keeps running while they are away, and while a move is under way: the
+// world no longer holds for anything.
 
 // anchorAt is AnchorAtMs, or StartedAt when that is still zero (a run that
 // has never had its time scale changed).
@@ -27,72 +29,45 @@ func (r *Run) clockNow(now int64) int64 {
 	return now
 }
 
-// DayAt returns the in-game day for a wall-clock time, from the current
-// anchor. It is pause-aware: everything built on it (CatchUp, WatchAt,
-// NextDayAtMs) inherits the pause through clockNow.
-func (r *Run) DayAt(nowMs int64) int {
+// MinuteAt returns T, the in-game minute (from 6am day 0) the clock reads at
+// wall-clock nowMs, from the current anchor. It is pause-aware: everything
+// built on it inherits the pause through clockNow.
+func (r *Run) MinuteAt(nowMs int64) int64 {
 	if r.TimeScaleMs <= 0 {
-		return r.CurrentDay
+		return r.CurrentMin
 	}
 	elapsed := r.clockNow(nowMs) - r.anchorAt()
 	if elapsed < 0 {
-		return r.CurrentDay
+		return r.CurrentMin
 	}
-	return r.AnchorDay + int(elapsed/r.TimeScaleMs)
+	return r.AnchorMin + elapsed*1440/r.TimeScaleMs
 }
 
-// dayStartAt is the wall-clock time the day DayAt(nowMs) began.
-func (r *Run) dayStartAt(nowMs int64) int64 {
-	return r.anchorAt() + int64(r.DayAt(nowMs)-r.AnchorDay)*r.TimeScaleMs
-}
-
-// WatchAt returns which of the day's four watches (0 Morning .. 3 Night)
-// nowMs falls in, clamped to range.
-func (r *Run) WatchAt(nowMs int64) int {
+// WallAtMinute is MinuteAt's inverse while running (ignores pause): the
+// wall-clock time at which in-game minute m is reached, from the current
+// anchor. Used to tell whether a tick happens while the player is away
+// (§3.1 Presence: any tick more than 60 real seconds after the last poll),
+// and by the API layer to date "ahead" items.
+func (r *Run) WallAtMinute(m int64) int64 {
 	if r.TimeScaleMs <= 0 {
-		return 0
+		return r.anchorAt()
 	}
-	frac := float64(r.clockNow(nowMs)-r.dayStartAt(nowMs)) / float64(r.TimeScaleMs)
-	w := int(math.Floor(4 * frac))
-	if w < 0 {
-		return 0
-	}
-	if w > 3 {
-		return 3
-	}
-	return w
+	return r.anchorAt() + (m-r.AnchorMin)*r.TimeScaleMs/1440
 }
+
+// DayAt returns the in-game day for a wall-clock time.
+func (r *Run) DayAt(nowMs int64) int { return int(r.MinuteAt(nowMs) / 1440) }
 
 // NextDayAtMs is the wall-clock time dawn next arrives. While paused, it is
 // instead when dawn would arrive if the run were resumed right now.
 func (r *Run) NextDayAtMs(nowMs int64) int64 {
-	next := r.dayStartAt(nowMs) + r.TimeScaleMs
+	m := r.MinuteAt(nowMs)
+	nextDayMin := (m/1440 + 1) * 1440
+	next := r.WallAtMinute(nextDayMin)
 	if r.PausedAtMs != 0 {
 		next += nowMs - r.PausedAtMs
 	}
 	return next
-}
-
-// NextFreeWatch is the earliest watch (0..3) not yet spent, covered or gone;
-// SlotsPerDay (4) means none is left today.
-func (r *Run) NextFreeWatch() int {
-	return SlotsPerDay - r.SlotsLeft
-}
-
-// StartWatch marks every watch up to and including w as spent, which is how
-// a watch that passed unplayed becomes gone. It refuses a watch outside
-// 0..3, or one a move has already been played into (NextFreeWatch() > w).
-func (r *Run) StartWatch(w int) error {
-	if w < 0 || w > 3 {
-		return fmt.Errorf("watch %d out of range", w)
-	}
-	if r.NextFreeWatch() > w {
-		return fmt.Errorf("watch %d already spent", w)
-	}
-	if left := SlotsPerDay - w; left < r.SlotsLeft {
-		r.SlotsLeft = left
-	}
-	return nil
 }
 
 // Pause freezes the clock at now. It refuses a run that is not active, or
@@ -108,9 +83,8 @@ func (r *Run) Pause(now int64) error {
 	return nil
 }
 
-// Resume unfreezes the clock, re-anchoring so the day, watch and in-day
-// fraction at now are exactly what they were at the moment of Pause. It
-// refuses a run that is not paused.
+// Resume unfreezes the clock, re-anchoring so T at now is exactly what it
+// was at the moment of Pause. It refuses a run that is not paused.
 func (r *Run) Resume(now int64) error {
 	if r.PausedAtMs == 0 {
 		return fmt.Errorf("run is not paused")
@@ -124,30 +98,25 @@ func (r *Run) Resume(now int64) error {
 	return nil
 }
 
-// SetTimeScale changes real-ms-per-day without jumping the current day.
+// SetTimeScale changes real-ms-per-minute without jumping T.
 func (r *Run) SetTimeScale(nowMs int64, scaleMs int64) error {
 	if scaleMs < 1000 {
 		return fmt.Errorf("time scale too small: %d ms/day", scaleMs)
 	}
-	r.CurrentDay = r.DayAt(nowMs)
-	r.AnchorDay = r.CurrentDay
+	r.CurrentMin = r.MinuteAt(nowMs)
+	r.CurrentDay = int(r.CurrentMin / 1440)
+	r.AnchorMin = r.CurrentMin
 	r.AnchorAtMs = r.clockNow(nowMs)
 	r.TimeScaleMs = scaleMs
 	return nil
 }
 
-// DayReport is what happened during one resolved day while the player was
-// away. One report still covers the whole day; the world now resolves it
-// watch by watch, but plugin hooks only need the day's shape.
+// DayReport is what happened during one in-game day while the player was
+// away or the world ticked past it. One report still covers the whole day,
+// resolved tick by tick.
 type DayReport struct {
-	Day int
-	// Dawned is true only for the report that actually crossed into Day (the
-	// dawn() call that started it), not for every CatchUp call that happens
-	// to resolve a watch on a day already begun. game.catchUp gates the
-	// day_advanced hook on this so a poll landing between two watch
-	// boundaries of the same day does not fan it out again (plugin.go §8:
-	// "once per resolved day").
-	Dawned bool
+	Day    int
+	Dawned bool // true only for the tick that actually crossed into Day
 	Fired  []PendingEvent
 	Risks  []RiskItem // checklist items that triggered
 	Missed []MissedThing
@@ -156,38 +125,32 @@ type DayReport struct {
 
 // MaxCatchUpDays bounds batch resolution on return.
 const MaxCatchUpDays = 60
+const maxCatchUpMinutes = MaxCatchUpDays * 1440
 
-// before reports whether (day, watch) is strictly earlier than (day2, watch2).
-func before(day, watch, day2, watch2 int) bool {
-	return day < day2 || (day == day2 && watch < watch2)
-}
-
-// CatchUp advances the run to the (day, watch) implied by nowMs, walking
-// every intermediate watch in order so pending events, risks and things the
-// player let slide surface in the watch they were due, not all at once at
-// dawn. It caps at MaxCatchUpDays so a run abandoned for a year does not
+// CatchUp advances the run to the minute implied by nowMs, walking every
+// 15-minute tick in order so pending events, risks and things the player let
+// slide surface at the minute they were due, not all at once. seenMs is the
+// last time the player was known to be looking at the screen (a GET poll);
+// any tick whose wall-clock moment lands more than 60 real seconds after it
+// is an away tick (§3.1 Presence), which is all the bedtime-while-away rule
+// needs. It caps at MaxCatchUpDays so a run abandoned for a year does not
 // resolve thousands of days on one request; the remainder is dropped and the
-// clock re-anchored to the start of the cap day, with a system beat recorded.
-// Returns one report per day touched.
-func (r *Run) CatchUp(nowMs int64) []DayReport {
+// clock re-anchored to the cap, with a system beat recorded. Returns one
+// report per day touched.
+func (r *Run) CatchUp(nowMs, seenMs int64) []DayReport {
 	if r.Status != "active" {
 		return nil
 	}
 	capped := false
-	if r.DayAt(nowMs)-r.CurrentDay > MaxCatchUpDays {
-		r.AnchorDay = r.CurrentDay + MaxCatchUpDays
-		// clockNow, not nowMs: while paused, nowMs may be later than the
-		// pause point (e.g. a move that was in flight when the player
-		// paused finally lands), and anchoring at raw nowMs would put the
-		// new anchor after PausedAtMs, making DayAt see negative elapsed
-		// time and fall back to the pre-cap CurrentDay (§8, finding).
+	target := r.MinuteAt(nowMs)
+	if target-r.CurrentMin > maxCatchUpMinutes {
+		r.AnchorMin = r.CurrentMin + maxCatchUpMinutes
+		// clockNow, not nowMs: see the note this replaces below.
 		r.AnchorAtMs = r.clockNow(nowMs)
 		capped = true
+		target = r.MinuteAt(nowMs)
 	}
-	// Recomputed after any re-anchoring above, so a capped return targets the
-	// start of the cap day (watch 0) rather than the pre-cap moment.
-	targetDay, targetWatch := r.DayAt(nowMs), r.WatchAt(nowMs)
-	if !before(r.CurrentDay, r.CurrentWatch, targetDay, targetWatch) {
+	if target <= r.CurrentMin {
 		return nil
 	}
 
@@ -199,15 +162,26 @@ func (r *Run) CatchUp(nowMs int64) []DayReport {
 		reports = append(reports, DayReport{Day: day})
 		return &reports[len(reports)-1]
 	}
-	for before(r.CurrentDay, r.CurrentWatch, targetDay, targetWatch) {
-		if r.CurrentWatch >= 3 {
-			r.CurrentDay++
-			r.CurrentWatch = -1
-			r.dawn(reportFor(r.CurrentDay))
-			continue
+
+	// Walk to the next 15-minute grid line, not just +TickMinutes from
+	// wherever CurrentMin happens to sit: a caller that left CurrentMin off
+	// the grid (a stale save, say) would otherwise never land on a multiple
+	// of 60 or 1440 again, and the dawn and hourly checks would never fire
+	// (finding). Once the first step lands on the grid, every following step
+	// is a full, grid-aligned tick, exactly as before.
+	tm := DefaultTuning.TickMinutes
+	next := (r.CurrentMin/tm + 1) * tm
+	for r.CurrentMin < target {
+		dt := next - r.CurrentMin
+		r.CurrentMin = next
+		r.CurrentDay = int(r.CurrentMin / 1440)
+		away := r.WallAtMinute(r.CurrentMin) > seenMs+60_000
+		rep := reportFor(r.CurrentDay)
+		if r.CurrentMin%1440 == 0 {
+			r.dawn(rep)
 		}
-		r.CurrentWatch++
-		r.resolveWatch(r.CurrentWatch, reportFor(r.CurrentDay))
+		r.tick(r.CurrentMin, dt, away, rep)
+		next += tm
 	}
 	if capped {
 		r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "system",
@@ -216,14 +190,18 @@ func (r *Run) CatchUp(nowMs int64) []DayReport {
 	return reports
 }
 
-// dawn runs everything that happens once, at the start of a new day: the
-// slot reset, month-end obligations, and papers left over from two days ago
-// becoming missed things.
+// dawn runs everything that happens once, at the start of a new day: cups
+// and stress reset, month-end obligations, and papers left over from two
+// days ago becoming missed things. (The dawn deal of arrivals, heat, vendor
+// progress and the ledger card are milestones 2, 4 and 6.)
 func (r *Run) dawn(rep *DayReport) {
 	rep.Dawned = true
-	r.SlotsLeft = SlotsPerDay
+	r.Body.CupsToday = 0
+	r.Body.StressToday = 0
 
-	// Monthly obligations never pause.
+	// Monthly obligations never pause. (Real calendar due-dates replace this
+	// in milestone 2; for now the day-count rule from before the minute
+	// clock is kept, just measured in the new day index.)
 	if r.CurrentDay > 0 && r.CurrentDay%30 == 0 {
 		for _, o := range r.Player.MonthlyObligations {
 			r.World.Money -= o.Amount
@@ -247,43 +225,49 @@ func (r *Run) dawn(rep *DayReport) {
 	}
 }
 
-// resolveWatch runs everything the world may do as watch w of the current
-// day is entered: pending events due by now fire, unticked risks may
-// surface, and things the player let slide may resurface. Weekly and daily
-// probabilities are converted to a per-watch rate (28 watches/week, 4/day)
-// so the same content numbers read the same regardless of the watch grain.
-func (r *Run) resolveWatch(w int, rep *DayReport) {
-	day := r.CurrentDay
+// tick runs everything the world may do at minute t: the body, the
+// bedtime-while-away rule, an occupying action ending, pending events due by
+// now, and (on the hour) risk and missed-thing rolls (§3.1). dt is how many
+// minutes actually elapsed to reach t: ordinarily TickMinutes, but shorter
+// for the one catch-up step that realigns onto the 15-minute grid.
+func (r *Run) tick(t, dt int64, away bool, rep *DayReport) {
+	r.maybeBedtime(t, away)
+	r.tickBody(t, dt)
+	if r.Body.AsleepUntil != 0 && t >= r.Body.AsleepUntil {
+		r.wake(t)
+	}
+	if r.Busy != nil && t >= r.Busy.UntilMin {
+		r.endBusy(t)
+	}
 
-	// Pending events due by this watch roll against their probability.
 	for i := range r.Pending {
 		ev := &r.Pending[i]
-		if ev.Fired {
-			continue
-		}
-		if ev.DueDay > day || (ev.DueDay == day && ev.DueWatch > w) {
+		if ev.Fired || ev.DueMin > t {
 			continue
 		}
 		ev.Fired = true // due events are consumed whether or not they fire
 		if r.Roll(ev.Probability) {
 			rep.Fired = append(rep.Fired, *ev)
-			r.Log = append(r.Log, LogEntry{Day: day, Kind: "event", Watch: w, Text: ev.Description, Source: ev.Source})
+			r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "event", AtMin: t, Text: ev.Description, Source: ev.Source})
 			r.Todos = append(r.Todos, Todo{
-				ID: fmt.Sprintf("todo-%d-%s", day, ev.ID), Day: day,
+				ID: fmt.Sprintf("todo-%d-%s", r.CurrentDay, ev.ID), Day: r.CurrentDay,
 				Text: ev.Description, Source: ev.Source,
 			})
 		}
 	}
 
-	// Unticked risk items may surface. Weekly probability -> per-watch.
+	if t%60 != 0 {
+		return
+	}
+
 	for i := range r.Risks {
 		ri := &r.Risks[i]
 		if ri.Ticked || ri.TriggerProbPerWeek <= 0 || !r.riskApplies(ri) {
 			continue
 		}
-		perWatch := 1 - math.Pow(1-clamp01(ri.TriggerProbPerWeek), 1.0/28.0)
-		if r.Roll(perWatch) {
-			ri.LastTriggeredDay = day
+		perHour := 1 - math.Pow(1-clamp01(ri.TriggerProbPerWeek), 1.0/DefaultTuning.RiskWeekHours)
+		if r.Roll(perHour) {
+			ri.LastTriggeredDay = r.CurrentDay
 			ri.Discovered = true
 			rep.Risks = append(rep.Risks, *ri)
 			// The consequence is best or worst case; the engine rolls 50/50 in v1.
@@ -291,28 +275,24 @@ func (r *Run) resolveWatch(w int, rep *DayReport) {
 			if r.Roll(0.5) {
 				text = ri.WorstCase
 			}
-			r.Log = append(r.Log, LogEntry{Day: day, Kind: "event", Watch: w, Text: text, Source: "risk:" + ri.ID})
+			r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "event", AtMin: t, Text: text, Source: "risk:" + ri.ID})
 			r.Todos = append(r.Todos, Todo{
-				ID: fmt.Sprintf("todo-%d-risk-%s", day, ri.ID), Day: day,
+				ID: fmt.Sprintf("todo-%d-risk-%s", r.CurrentDay, ri.ID), Day: r.CurrentDay,
 				Text: text, Source: "risk:" + ri.ID,
 			})
 		}
 	}
 
-	// Things the player ignored resurface, each with a small per-watch chance
-	// (0.08/day -> 1-0.92^(1/4) per watch).
 	for i := range r.Missed {
 		m := &r.Missed[i]
-		if m.Resurfaced {
+		if m.Resurfaced || r.CurrentDay-m.Day < DefaultTuning.MissedAfterDays {
 			continue
 		}
-		if day-m.Day < 3 {
-			continue
-		}
-		if r.Roll(1 - math.Pow(0.92, 0.25)) {
+		perHour := 1 - math.Pow(0.92, 1.0/DefaultTuning.MissedDayHours)
+		if r.Roll(perHour) {
 			m.Resurfaced = true
 			rep.Missed = append(rep.Missed, *m)
-			r.Log = append(r.Log, LogEntry{Day: day, Kind: "event", Watch: w,
+			r.Log = append(r.Log, LogEntry{Day: r.CurrentDay, Kind: "event", AtMin: t,
 				Text: "Something you let slide comes back: " + m.What, Source: "missed"})
 		}
 	}

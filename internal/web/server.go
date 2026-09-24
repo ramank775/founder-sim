@@ -10,6 +10,7 @@ import (
 	"html/template"
 	"io/fs"
 	"log"
+	"math"
 	"mime"
 	"net/http"
 	"strconv"
@@ -59,6 +60,9 @@ func New(a *auth.Auth, g *game.Service, c *auth.Cipher, hub *bridge.Hub, dev boo
 		"safe":   func(s string) template.HTML { return template.HTML(sanitizeHTML(s)) },
 		"deref":  func(p *int64) int64 { return *p },
 		"list":   func(xs ...int) []int { return xs },
+		"clock":  engine.ClockString,
+		"band":   engine.Band,
+		"round5": func(x float64) int { return int(math.Round(x/5) * 5) },
 		"nl2p": func(s string) template.HTML {
 			var b strings.Builder
 			for _, para := range strings.Split(strings.TrimSpace(s), "\n\n") {
@@ -90,7 +94,13 @@ func (s *Server) routes() {
 	m.Handle("/bridge/", bridge.Handler(s.Hub, s.Game.Store))
 	m.HandleFunc("GET /new", s.withPlayer(s.newRun, true))
 	m.HandleFunc("POST /new", s.withPlayer(s.newRunSubmit, true))
-	m.HandleFunc("GET /run/{id}", s.withRun(s.gamePage))
+	// The new screen (docs/GAME_SCREEN.md §7) is designed separately and
+	// lands in milestone 3; until then GET /run/{id} serves the classic,
+	// server-rendered view, kept at parity with the engine on this branch.
+	// gamePage (the Four Watches Preact board) and its static files are left
+	// in place but unrouted: they predate the minute clock and would not
+	// work against it.
+	m.HandleFunc("GET /run/{id}", s.withRun(s.runPage))
 	m.HandleFunc("GET /run/{id}/classic", s.withRun(s.runPage))
 	s.apiRoutes()
 	sub, err := fs.Sub(staticFS, "static")
@@ -99,8 +109,15 @@ func (s *Server) routes() {
 	}
 	m.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(sub)))
 	m.HandleFunc("POST /run/{id}/act", s.withRun(s.act))
+	m.HandleFunc("POST /run/{id}/work", s.withRun(s.work))
+	m.HandleFunc("POST /run/{id}/coffee", s.withRun(s.coffee))
+	m.HandleFunc("POST /run/{id}/sleep", s.withRun(s.sleep))
+	m.HandleFunc("POST /run/{id}/wake", s.withRun(s.wake))
 	m.HandleFunc("POST /run/{id}/balance", s.withRun(s.balance))
 	m.HandleFunc("POST /run/{id}/pin", s.withRun(s.pin))
+	m.HandleFunc("POST /run/{id}/pause", s.withRun(s.pauseRun))
+	m.HandleFunc("POST /run/{id}/resume", s.withRun(s.resumeRun))
+	m.HandleFunc("GET /run/{id}/hud", s.withRun(s.hud))
 	m.HandleFunc("POST /run/{id}/todo/{todo}/{what}", s.withRun(s.todo))
 	m.HandleFunc("POST /run/{id}/tool/{plugin}/{tool}", s.withRun(s.tool))
 	m.HandleFunc("POST /run/{id}/exit", s.withRun(s.exit))
@@ -379,12 +396,71 @@ func (s *Server) act(w http.ResponseWriter, r *http.Request, p *store.Player, re
 		s.fail(w, r, 500, err.Error())
 		return
 	}
-	res, err := s.Game.Turn(r.Context(), p, cfg, rec, r.FormValue("action"))
+	giveMin, _ := strconv.ParseInt(r.FormValue("give_min"), 10, 64)
+	res, err := s.Game.Turn(r.Context(), p, cfg, rec, r.FormValue("action"), giveMin)
 	if err != nil {
 		s.fail(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.render(w, "frag_turn.html", s.runData(r, p, rec, map[string]any{"Turn": res}))
+}
+
+func (s *Server) work(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	minutes, _ := strconv.ParseInt(r.FormValue("minutes"), 10, 64)
+	fresh, err := s.Game.Work(r.Context(), rec.Run.ID, minutes)
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
+}
+
+func (s *Server) coffee(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	fresh, err := s.Game.Coffee(r.Context(), rec.Run.ID)
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
+}
+
+// sleep takes a wake time from a native <input type="time"> (HH:MM). The
+// service resolves it against the run's minute after catch-up, inside its
+// own lock, not the stale CurrentMin withRun's raw read handed this handler
+// (finding).
+func (s *Server) sleep(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	hh, mm, ok := parseClockTime(r.FormValue("wake_at"))
+	if !ok {
+		s.fail(w, r, http.StatusBadRequest, "bad wake time")
+		return
+	}
+	fresh, err := s.Game.SleepUntilClock(r.Context(), rec.Run.ID, hh*60+mm)
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
+}
+
+func (s *Server) wake(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	fresh, err := s.Game.WakeUp(r.Context(), rec.Run.ID)
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
+}
+
+// parseClockTime reads a native time input's "HH:MM" value.
+func parseClockTime(s string) (hh, mm int64, ok bool) {
+	var h, m int
+	if n, err := fmt.Sscanf(s, "%d:%d", &h, &m); n != 2 || err != nil {
+		return 0, 0, false
+	}
+	if h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, 0, false
+	}
+	return int64(h), int64(m), true
 }
 
 func (s *Server) balance(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
@@ -395,8 +471,8 @@ func (s *Server) balance(w http.ResponseWriter, r *http.Request, p *store.Player
 		}
 	}
 	// Route through the locked service, the same as the new screen's
-	// balance route: it uses the current watch (WatchAt(now)), refuses while
-	// paused or with a move in flight, and never races an unlocked save.
+	// balance route: allowed even mid-move, refused only while paused or
+	// ended, and never races an unlocked save.
 	fresh, err := s.Game.Look(r.Context(), rec.Run.ID)
 	if err != nil {
 		s.fail(w, r, http.StatusBadRequest, err.Error())
@@ -418,6 +494,40 @@ func (s *Server) pin(w http.ResponseWriter, r *http.Request, p *store.Player, re
 		return
 	}
 	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
+}
+
+// pauseRun and resumeRun are the classic view's escape from the running
+// clock (docs/GAME_SCREEN.md §3.1: "Pause is the only escape"); the sticky
+// top bar carries the button (finding).
+func (s *Server) pauseRun(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	fresh, err := s.Game.Pause(r.Context(), rec.Run.ID)
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
+}
+
+func (s *Server) resumeRun(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	fresh, err := s.Game.Resume(r.Context(), rec.Run.ID)
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.render(w, "frag_turn.html", s.runData(r, p, fresh, nil))
+}
+
+// hud serves the sticky top bar's own poll target: a small, frequent GET
+// through the same locked State() path as a page load, so the classic view
+// keeps `seen` current while the player is reading it rather than acting
+// (finding, docs/GAME_SCREEN.md §3.1 Presence).
+func (s *Server) hud(w http.ResponseWriter, r *http.Request, p *store.Player, rec *store.RunRecord) {
+	fresh, err := s.Game.State(r.Context(), rec.Run.ID)
+	if err != nil {
+		log.Printf("hud: %v", err)
+		fresh = rec
+	}
+	s.render(w, "hud", s.runData(r, p, fresh, nil))
 }
 
 // todo lets a paper go. There is no free "done": a paper only closes when a

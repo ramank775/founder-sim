@@ -5,10 +5,47 @@
 
 {{if eq .Run.Status "active"}}
 <form hx-post="/run/{{.Run.ID}}/act" hx-target="#game" hx-swap="outerHTML" hx-indicator="#act-form" id="act-form" class="card">
-  <label>What do you do?</label>
-  <textarea name="action" required placeholder="Message two agencies for a quote. / Tell my father about it over dinner. / Look up what a payment gateway needs."></textarea>
+  <label>In your own words</label>
+  <textarea name="action" required></textarea>
+  <label>Give it</label>
+  <select name="give_min">
+    <option value="15">15 min</option>
+    <option value="30">30 min</option>
+    <option value="60" selected>1 h</option>
+    <option value="120">2 h</option>
+    <option value="180">3 h</option>
+    <option value="240">4 h</option>
+    <option value="0">As long as it takes</option>
+  </select>
   <p><button type="submit">Do it</button> <span class="spinner muted small">the day passes…</span></p>
 </form>
+
+<div class="card controls">
+  <form hx-post="/run/{{.Run.ID}}/work" hx-target="#game" hx-swap="outerHTML">
+    <select name="minutes">
+      <option value="30">30 min</option>
+      <option value="60" selected>1 h</option>
+      <option value="120">2 h</option>
+      <option value="180">3 h</option>
+      <option value="240">4 h</option>
+    </select>
+    <button class="ghost" type="submit">Work</button>
+  </form>
+  <form hx-post="/run/{{.Run.ID}}/coffee" hx-target="#game" hx-swap="outerHTML">
+    <button class="ghost" type="submit">Coffee</button>
+  </form>
+  {{if .Run.Body.AsleepUntil}}
+  <form hx-post="/run/{{.Run.ID}}/wake" hx-target="#game" hx-swap="outerHTML">
+    <button class="ghost" type="submit">Get up</button>
+  </form>
+  {{else}}
+  <form hx-post="/run/{{.Run.ID}}/sleep" hx-target="#game" hx-swap="outerHTML">
+    <label style="display:inline;margin:0">Wake at</label>
+    <input type="time" name="wake_at" value="07:00" required>
+    <button class="ghost" type="submit">Sleep</button>
+  </form>
+  {{end}}
+</div>
 
 {{range .Tools}}
 <div class="card">

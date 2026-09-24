@@ -33,6 +33,15 @@ button.ghost { background:transparent; color:var(--accent); border:1px solid var
 .todos li { margin:4px 0 } .todos form { display:inline }
 .err { color:#b3261e; background:rgba(179,38,30,.08); padding:8px 12px; border-radius:4px }
 .pins { font-size:14px; color:var(--muted) } .pins b { color:var(--ink) }
+.hud { font-size:14px; color:var(--muted); position:sticky; top:0; z-index:5 }
+.hud b { color:var(--ink) }
+.hud-top { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+.hud-top form { margin-left:auto }
+.bar { position:relative; height:8px; border-radius:4px; background:var(--line); overflow:hidden; margin:8px 0 }
+.bar i { display:block; height:100%; background:var(--accent); font-style:normal }
+.bar i.endstop { position:absolute; top:0; bottom:0; width:2px; background:var(--ink); opacity:.5 }
+.controls { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0 }
+.controls form { display:inline-flex; gap:6px; align-items:center }
 .htmx-request .spinner { display:inline } .spinner { display:none }
 details summary { cursor:pointer; color:var(--muted); font-size:14px }
 pre { white-space:pre-wrap; font-size:12px; background:var(--panel); padding:8px; border:1px solid var(--line) }

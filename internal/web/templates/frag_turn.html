@@ -1,7 +1,8 @@
 <div id="game">
+  {{template "hud" .}}
   <div id="turn-error"></div>
   {{if .ShowBalance}}
-  <p class="card">Balance: <b>{{rupees .Balance}}</b>{{if .BalanceCost}} <span class="muted small">(that took a slot)</span>{{end}}</p>
+  <p class="card">Balance: <b>{{rupees .Balance}}</b></p>
   {{end}}
   {{with .Turn}}{{if .Reports}}
   <div class="card small muted">
@@ -36,7 +37,7 @@
   </div>
   {{end}}
 
-  <p class="pins">Day <b>{{.View.Day}}</b> · slots left <b>{{.View.SlotsLeft}}</b>
+  <p class="pins">Day <b>{{.View.Day}}</b>
     {{if .View.Money}}· money <b>{{rupees (deref .View.Money)}}</b>
       <form style="display:inline" hx-post="/run/{{.Run.ID}}/pin" hx-target="#game" hx-swap="outerHTML"><input type="hidden" name="unpin" value="1"><button class="ghost" type="submit">unpin</button></form>
     {{else}}

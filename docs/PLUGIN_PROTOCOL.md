@@ -48,7 +48,7 @@ The engine only calls routes for capabilities the manifest declares.
 
 ## Hooks (`capabilities: ["hooks"]`)
 
-Kinds: `run_started`, `day_advanced` (payload `{"day": n}`), `turn_resolved` (payload `{"action", "narration", "slot_cost"}`), `event_fired` (payload `{"source", "description"}`), `run_exited`.
+Kinds: `run_started`, `day_advanced` (payload `{"day": n}`), `turn_resolved` (payload `{"action", "narration", "minutes"}`), `event_fired` (payload `{"source", "description"}`), `run_exited`.
 
 ```json
 // request
@@ -91,7 +91,7 @@ Return a `kb.Bundle` (the same shape `founder-sim-content build` produces: `mani
 }
 ```
 
-Anything else in the proposal (`narration`, `slot_cost`, `outcomes`, core-state ops) is rejected with a reason you can see in the server log. The conformance suite fails a plugin whose proposals include any of it.
+Anything else in the proposal (`narration`, `minutes`, `strain`, `outcomes`, core-state ops) is rejected with a reason you can see in the server log. The conformance suite fails a plugin whose proposals include any of it.
 
 ## Conformance
 

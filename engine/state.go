@@ -5,8 +5,10 @@
 package engine
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Segment is the internal classification of an idea. Never shown to the player.
@@ -83,6 +85,15 @@ type RiskItem struct {
 	LastTriggeredDay int    `json:"last_triggered_day,omitempty"`
 }
 
+// Job is the founder's day job. It gates office hours (which double the
+// awake energy drain, §3.3) and the family's job-talk ladder (milestone 2).
+type Job struct {
+	Status  string `json:"status"`         // employed | on_notice | resigned
+	From    int64  `json:"from,omitempty"` // office hours, weekdays: minute-of-day (0=midnight)
+	To      int64  `json:"to,omitempty"`
+	LastDay int64  `json:"last_day,omitempty"` // in-game minute of the last day on notice; 0 = none
+}
+
 // NPC is a character from the player's real life, populated lazily.
 type NPC struct {
 	ID                string  `json:"id"`
@@ -93,13 +104,11 @@ type NPC struct {
 	Source            string  `json:"source"`      // "player" | "engine" | plugin name
 }
 
-// PendingEvent is something the engine has scheduled to surface on DueDay,
-// at DueWatch or later that day.
+// PendingEvent is something the engine has scheduled to surface at DueMin.
 type PendingEvent struct {
 	ID          string  `json:"id"`
-	DueDay      int     `json:"due_day"`
-	DueWatch    int     `json:"due_watch"` // 0..3; drawn from the run's RNG when scheduled
-	Source      string  `json:"source"`    // risk item id, npc id, plugin name, "llm"...
+	DueMin      int64   `json:"due_min"`
+	Source      string  `json:"source"` // risk item id, npc id, plugin name, "llm"...
 	Description string  `json:"description"`
 	Probability float64 `json:"probability"` // chance it actually fires when due; 1 = certain
 	Fired       bool    `json:"fired"`
@@ -136,20 +145,28 @@ type Run struct {
 	ID        string `json:"id"`
 	Seed      int64  `json:"seed"`
 	StartedAt int64  `json:"started_at"` // unix ms, wall clock
+	// StartDate is the calendar date (YYYY-MM-DD) of in-game day 0, so
+	// weekdays and calendar-driven dates line up with a real calendar even
+	// though the clock runs at TimeScaleMs, not the wall's date (§3.1).
+	StartDate string `json:"start_date"`
 	// TimeScaleMs is real milliseconds per in-game day. Default 1 hour.
 	TimeScaleMs int64 `json:"time_scale_ms"`
-	AnchorDay   int   `json:"anchor_day"`             // day at AnchorAtMs; re-set when time scale changes
+	AnchorMin   int64 `json:"anchor_min"`             // in-game minute at AnchorAtMs; re-set on pause/resume/scale change
 	AnchorAtMs  int64 `json:"anchor_at_ms"`           // 0 means StartedAt
 	PausedAtMs  int64 `json:"paused_at_ms,omitempty"` // wall-clock time the run was paused; 0 = running
-	CurrentDay  int   `json:"current_day"`
-	// CurrentWatch is the last watch (0..3) of CurrentDay the world has
-	// resolved (risks, pending events, missed things); -1 means the day has
-	// dawned but no watch has resolved yet. It is distinct from SlotsLeft,
-	// which tracks the player's own moves, not the clock's progress.
-	CurrentWatch int    `json:"current_watch"`
-	SlotsLeft    int    `json:"slots_left"` // attention slots remaining today
-	Status       string `json:"status"`     // active | exited
-	Exit         *Exit  `json:"exit,omitempty"`
+	// CurrentMin is T, the in-game minute (from 6am day 0) the world has
+	// resolved up to: every tick, pending event, risk roll and missed thing
+	// this run has processed is at or before this minute. CurrentDay is kept
+	// in step (CurrentMin/1440) for convenience elsewhere in the engine and
+	// in the store.
+	CurrentMin int64  `json:"current_min"`
+	CurrentDay int    `json:"current_day"`
+	Status     string `json:"status"` // active | exited
+	Exit       *Exit  `json:"exit,omitempty"`
+
+	Body Body  `json:"body"`
+	Busy *Busy `json:"busy,omitempty"`
+	Job  Job   `json:"job"`
 
 	Player  Player         `json:"player"`
 	World   World          `json:"world"`
@@ -166,39 +183,44 @@ type Run struct {
 // LogEntry is a narrated moment. This is what the player reads.
 type LogEntry struct {
 	Day    int    `json:"day"`
-	Kind   string `json:"kind"` // narration | event | system | look
+	Kind   string `json:"kind"` // narration | event | system | look | work
 	Text   string `json:"text"` // full joined prose: setup, then Outcome if rolled
 	Source string `json:"source,omitempty"`
 
 	// Beat fields, set on moves (Kind "narration") and looks (Kind "look").
-	Watch    int      `json:"watch"`
+	AtMin    int64    `json:"at_min"`
 	Action   string   `json:"action,omitempty"`   // the player's words, verbatim
 	About    string   `json:"about,omitempty"`    // text of the paper taken up
 	Headline string   `json:"headline,omitempty"` // at most 8 words; the stamp
 	Outcome  string   `json:"outcome,omitempty"`  // the rolled branch's own prose
 	Rolled   bool     `json:"rolled,omitempty"`   // len(Outcomes) >= 2
-	Cost     int      `json:"cost,omitempty"`
+	Minutes  int64    `json:"minutes,omitempty"`
 	Changes  []string `json:"changes,omitempty"` // chip strings, already formatted
 }
-
-// SlotsPerDay is how many attention slots a day has. Every action costs >= 1.
-const SlotsPerDay = 4
 
 // DefaultTimeScaleMs is 1 in-game day = 1 real hour.
 const DefaultTimeScaleMs int64 = 60 * 60 * 1000
 
-// NewRun creates a fresh active run at day 0 from a player profile.
+// startMinute is T at the moment a fresh run begins: 7am on day 0, 60
+// minutes after the 6am day boundary (docs/GAME_SCREEN.md §3.1's worked
+// example: "A run starts at 7 am, awake, at E 80").
+const startMinute int64 = 60
+
+// NewRun creates a fresh active run at 7am, day 0, from a player profile.
 func NewRun(id string, seed int64, startedAt int64, p Player) *Run {
 	return &Run{
-		ID:           id,
-		Seed:         seed,
-		StartedAt:    startedAt,
-		TimeScaleMs:  DefaultTimeScaleMs,
-		CurrentDay:   0,
-		CurrentWatch: -1,
-		SlotsLeft:    SlotsPerDay,
-		Status:       "active",
-		Player:       p,
+		ID:          id,
+		Seed:        seed,
+		StartedAt:   startedAt,
+		StartDate:   dateOfMs(startedAt),
+		TimeScaleMs: DefaultTimeScaleMs,
+		AnchorMin:   startMinute,
+		CurrentMin:  startMinute,
+		CurrentDay:  0,
+		Status:      "active",
+		Player:      p,
+		Body:        Body{Energy: 80},
+		Job:         Job{Status: "employed", From: 600, To: 1140}, // 10am-7pm; see the CLAUDE.md report for why this is fixed rather than asked at start
 		World: World{
 			Money:   p.Savings,
 			Metrics: map[string]int{},
@@ -213,7 +235,6 @@ func NewRun(id string, seed int64, startedAt int64, p Player) *Run {
 type PlayerView struct {
 	RunID         string         `json:"run_id"`
 	Day           int            `json:"day"`
-	SlotsLeft     int            `json:"slots_left"`
 	Status        string         `json:"status"`
 	Idea          string         `json:"idea"`
 	Technical     bool           `json:"technical"`
@@ -235,7 +256,6 @@ func (r *Run) View() PlayerView {
 	v := PlayerView{
 		RunID:         r.ID,
 		Day:           r.CurrentDay,
-		SlotsLeft:     r.SlotsLeft,
 		Status:        r.Status,
 		Idea:          r.Player.Idea,
 		Technical:     r.Player.Technical,
@@ -284,6 +304,55 @@ func playerSource(s string) string {
 		return s
 	}
 	return ""
+}
+
+// Migrate upgrades a run saved before the minute clock (docs/GAME_SCREEN.md
+// §10, "Old runs (dev data only)"; `data/` is never committed, and this run
+// has no other users, so this is a courtesy for whoever has a run open on
+// disk, not a production migration). raw is the exact bytes the ordinary
+// json.Unmarshal into r already ran on: the fields this needs (the old
+// resolved watch and day anchor) no longer exist on Run, so that unmarshal
+// silently dropped them, and they can only be recovered from raw. A no-op on
+// any run StartDate already dates, which every run NewRun creates does.
+func (r *Run) Migrate(raw []byte) {
+	if r.StartDate != "" {
+		return
+	}
+	var legacy struct {
+		CurrentWatch int `json:"current_watch"`
+		AnchorDay    int `json:"anchor_day"`
+		Pending      []struct {
+			DueDay   int `json:"due_day"`
+			DueWatch int `json:"due_watch"`
+		} `json:"pending"`
+	}
+	_ = json.Unmarshal(raw, &legacy)
+	r.StartDate = dateOfMs(r.StartedAt)
+	// One tick short of the boundary the old watch count implies: landing
+	// exactly on it (current_watch 3, the last watch before dawn) would put
+	// CurrentMin exactly on the next day's dawn minute, and the catch-up
+	// loop only runs dawn on the tick that *crosses into* a multiple of
+	// 1440, not one that starts already sitting on it — skipping that day's
+	// dawn entirely (finding). Landing one tick early lets the very next
+	// catch-up step cross the boundary normally.
+	r.CurrentMin = int64(r.CurrentDay)*1440 + 360*int64(legacy.CurrentWatch+1) - DefaultTuning.TickMinutes
+	r.AnchorMin = int64(legacy.AnchorDay) * 1440
+	r.Body = Body{Energy: 80}
+	r.Job = Job{Status: "employed", From: 600, To: 1140}
+	// PendingEvent used to carry DueDay/DueWatch; the plain Unmarshal into r
+	// above silently dropped them (Run.Pending only knows DueMin today), so
+	// every migrated pending event would otherwise read DueMin 0 and fire on
+	// the very first tick after load instead of when it was actually due.
+	for i := range r.Pending {
+		if i < len(legacy.Pending) {
+			r.Pending[i].DueMin = int64(legacy.Pending[i].DueDay)*1440 + 360*int64(legacy.Pending[i].DueWatch)
+		}
+	}
+}
+
+// dateOfMs is the calendar date (YYYY-MM-DD, UTC) of a wall-clock instant.
+func dateOfMs(ms int64) string {
+	return time.UnixMilli(ms).UTC().Format("2006-01-02")
 }
 
 // Rupees formats an amount with Indian digit grouping (##,##,###), no symbol.

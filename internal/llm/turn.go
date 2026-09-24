@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/ramank775/founder-sim/engine"
@@ -24,18 +25,21 @@ Rules you never break:
 - Be concrete and Indian: rupees, GST, CAs, MCA, WhatsApp, procurement, family. Use the FACTS given to you; do not invent regulations or fees beyond them. If the founder believes something false (an "imaginary wall"), you may let them keep believing it; reality only surfaces when they actually test it.
 - The HIDDEN CHECKLIST is for you only. Never list it or reveal an item the founder has not run into. When the founder genuinely completes an item (e.g. registers for GST), tick it with a risk_tick delta.
 - You do not decide luck. When an action could go more than one way, return several outcomes with weights; the engine rolls. Put what changes in typed deltas; prose alone changes nothing.
-- A day has four watches: morning, afternoon, evening, night. slot_cost is how many watches the action takes, starting with the current one; never exceed the cap you are given. Doing something yourself costs watches, not money; hiring costs money and still costs a watch to manage.
+- Time is continuous, in minutes; there are no watches or slots. Give "minutes": your own fresh (rested) estimate of how long the move would take, in minutes; the engine stretches it for tiredness and caffeine itself, and never shows the stretch to anyone. "kind" is "move" (the default) or "deep" for something that earns more focus and costs more per hour. "strain" (-4..8) is energy on top of the time cost: positive for a hard conversation, negative to give some back (a warm dinner, a small win). Doing something yourself costs time and energy, not money; hiring costs money and still costs time to manage.
 - Money: negative money_add to spend. You may not invent income; if the founder earns, it must come from a customer the state shows exists, and never more than 50000 in one turn.
 - NPCs: introduce a person only when the action needs one; use the founder's real people if they were described. Family and friends nag on their own schedule.
-- Keep narration to 2-5 short paragraphs, second person, present tense, no bullet points. Dry, a little wry, never cruel.
+- Keep narration to 2-5 short paragraphs, second person, present tense, no bullet points. Dry, a little wry, never cruel. Voice tiredness through the body if BODY is not fresh (a reread, a short temper, a typo caught late) — never by naming a number.
 - Give a headline: at most 8 words saying what happened, never judging or advising ("Papa hears it over lunch", not "A bold move"). One on the top level, and one on every outcome.
+- Mark an outcome "slip": true only when it is the founder's own mistake (fumbling, forgetting, snapping) — never the other side's action — so the engine can weigh it by how tired the founder is.
 
 Output: a single JSON object, nothing else, matching:
 {
   "narration": string,
   "headline": string,           // at most 8 words; see the rule above
-  "slot_cost": 1-4,
-  "outcomes": [{"weight": number, "narration": string, "headline": string, "deltas": [Delta]}],   // optional; 2-4 mutually exclusive branches
+  "kind": "move" | "deep",      // default "move"
+  "minutes": number,            // your fresh estimate, minutes
+  "strain": number,             // -4..8, optional (default 0)
+  "outcomes": [{"weight": number, "narration": string, "headline": string, "deltas": [Delta], "slip": bool}],   // optional; 2-4 mutually exclusive branches
   "deltas": [Delta],            // always applied
   "todos": [string],            // things that now need attention (max 5)
   "pending": [{"in_days": int, "description": string, "probability": 0-1}],  // things that may come back later
@@ -48,27 +52,32 @@ ops: money_add(amount), users_add(amount), metric_set(key, amount), pin(key), un
 type TurnInput struct {
 	Run       *engine.Run
 	Action    string
-	Watch     int               // 0..3: the watch this move plays into
-	WatchCap  int               // >=1: the most watches this move may take (the player's "give it" budget, clamped to what's left in the day)
+	Move      engine.MoveStart  // body factors captured when the move began (§3.4)
 	About     string            // text of the paper taken up, if any ("" = none)
 	SinceLast []engine.LogEntry // events that fired while the founder was away
 	Extra     []string          // plugin context (e.g. notepad contents), already labelled
 	Chapter   string
 }
 
-var watchNames = [4]string{"MORNING", "AFTERNOON", "EVENING", "NIGHT"}
-var watchHours = [4]string{"6 am to noon", "noon to 6 pm", "6 pm to midnight", "midnight to 6 am"}
-
-// watchName/watchHours are defensive about an out-of-range watch (should
-// never happen; the caller always passes 0..3).
-func clampWatch(w int) int {
-	if w < 0 {
-		return 0
+// bodyLine is the BODY block (§12): true state for the narrator's eyes only,
+// never a number the player-facing API repeats (§3.6).
+func bodyLine(r *engine.Run) string {
+	b := r.Body
+	band := engine.Band(b.Energy)
+	mood := engine.Mood(b.StressToday)
+	cups := "no cups"
+	switch {
+	case b.CupsToday == 1:
+		cups = "1 cup"
+	case b.CupsToday > 1:
+		cups = fmt.Sprintf("%d cups", b.CupsToday)
 	}
-	if w > 3 {
-		return 3
+	sleepNote := ""
+	if r.Cap() < 100 {
+		sleepNote = ", short on sleep"
 	}
-	return w
+	return fmt.Sprintf("BODY: %s (energy %.0f/100), awake %d h, %s%s, %s.",
+		band, b.Energy, b.AwakeMin/60, cups, sleepNote, mood)
 }
 
 // Turn asks the model for a proposal for the founder's action. It retries
@@ -127,13 +136,14 @@ func ParseProposal(s string) (engine.Proposal, error) {
 func (n *Narrator) buildTurnPrompt(in TurnInput) string {
 	r := in.Run
 	var b strings.Builder
-	w := clampWatch(in.Watch)
-	watchCap := in.WatchCap
-	if watchCap < 1 {
-		watchCap = 1
+	t := in.Move.StartMin
+	given := "as long as it takes"
+	if in.Move.GiveMin > 0 {
+		given = fmt.Sprintf("at most %d min", in.Move.GiveMin)
 	}
-	fmt.Fprintf(&b, "DAY %d, %s (%s). This action takes at most %d watch(es): slot_cost <= %d. Keep the narration in this time of day.\n\n",
-		r.CurrentDay, watchNames[w], watchHours[w], watchCap, watchCap)
+	fresh := int(math.Round(in.Move.FreshMinutes()))
+	fmt.Fprintf(&b, "TIME: %s, day %d, %s. The founder gives this %s ≈ %d fresh minutes of work.\n%s\n\n",
+		r.Weekday(t), r.CurrentDay, engine.ClockString(t), given, fresh, bodyLine(r))
 
 	if in.About != "" {
 		fmt.Fprintf(&b, "TAKING UP: %s\n\n", in.About)
@@ -249,7 +259,7 @@ func (n *Narrator) buildTurnPrompt(in TurnInput) string {
 	if moves := recentMoves(r, 4); len(moves) > 0 {
 		b.WriteString("RECENT MOVES\n")
 		for _, m := range moves {
-			fmt.Fprintf(&b, "- day %d %s: %q -> %s\n", m.Day, watchNames[clampWatch(m.Watch)], m.Action, m.Headline)
+			fmt.Fprintf(&b, "- day %d %s: %q -> %s\n", m.Day, engine.ClockString(m.AtMin), m.Action, m.Headline)
 		}
 		b.WriteString("\n")
 	}
