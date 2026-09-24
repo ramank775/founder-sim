@@ -664,8 +664,18 @@ func TestWhiteboardStaysEmptyOverSeededDaysDespitePluginTodos(t *testing.T) {
 		// `todos` (llm.Fake always proposes one) must land as papers, same
 		// as the plugin's, never on the whiteboard.
 		if day == 10 || day == 40 {
-			if _, err := s.Act(context.Background(), p, llm.Config{}, rec.Run.ID, "check on the build", "", 30); err != nil {
-				t.Fatal(err)
+			// The seed is random, so the founder may be asleep at this
+			// minute; let the clock run (an in-game hour a step) until
+			// they wake, rather than depending on the draw.
+			for step := 0; ; step++ {
+				_, err := s.Act(context.Background(), p, llm.Config{}, rec.Run.ID, "check on the build", "", 30)
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, ErrAsleep) || step > 48 {
+					t.Fatal(err)
+				}
+				now += 1000 / 24
 			}
 			waitIdle(t, s, rec.Run.ID)
 		}
