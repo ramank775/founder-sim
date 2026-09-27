@@ -217,47 +217,6 @@ func (s *Service) Start(ctx context.Context, p *store.Player, cfg llm.Config, in
 	return rec, nil
 }
 
-// TurnResult is what the web layer renders after an action.
-type TurnResult struct {
-	Narration string
-	Result    engine.Result
-	Reports   []engine.DayReport
-	Raw       string // raw model output, for the dev panel
-}
-
-// Turn runs one free-text action for the classic view. It delegates to Act
-// so both views share one lock and one save path — a run must never be
-// mutated outside the service lock (docs/GAME_SCREEN.md §3.1) — then blocks
-// until the move lands, since the classic template renders the result
-// synchronously rather than polling. giveMin <= 0 means "as long as it takes".
-func (s *Service) Turn(ctx context.Context, p *store.Player, cfg llm.Config, rec *store.RunRecord, action, about string, giveMin int64) (*TurnResult, error) {
-	runID := rec.Run.ID
-	if _, err := s.Act(ctx, p, cfg, runID, action, about, giveMin); err != nil {
-		return nil, err
-	}
-	for {
-		a := s.ActingFor(runID)
-		if a == nil {
-			break
-		}
-		if a.Err != "" {
-			return nil, errors.New(a.Err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-	fresh, err := s.loadRun(ctx, runID)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStore, err)
-	}
-	*rec = *fresh
-	dev := s.DevFor(runID)
-	return &TurnResult{Raw: dev.Raw, Result: engine.Result{Rejected: dev.Rejected}}, nil
-}
-
 // Refresh catches the clock up without taking an action (page load).
 func (s *Service) Refresh(ctx context.Context, rec *store.RunRecord) ([]engine.DayReport, error) {
 	s.mu.Lock()

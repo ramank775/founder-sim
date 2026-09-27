@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ramank775/founder-sim/bridge"
 	"github.com/ramank775/founder-sim/engine"
@@ -129,62 +131,115 @@ func TestWholeLoop(t *testing.T) {
 	if !strings.Contains(runURL, "/run/") {
 		t.Fatalf("expected redirect to run, got %s", runURL)
 	}
+	runID := strings.TrimPrefix(runURL, ts.URL+"/run/")
 
 	// Take an action.
-	code, body := post(t, c, runURL+"/act", url.Values{"action": {"Tell my father about it over dinner"}}, true)
-	if code != 200 || !strings.Contains(body, "Tell my father") || !strings.Contains(body, "raw model output") {
-		t.Fatalf("act failed: %d\n%s", code, body)
+	status, actBody := apiPost(t, c, ts.URL+"/api/run/"+runID+"/act", map[string]any{"text": "Tell my father about it over dinner"})
+	if status != http.StatusAccepted {
+		t.Fatalf("act: expected 202, got %d: %v", status, actBody)
 	}
-	// The HUD lives outside #game now (finding: it used to scroll away with
-	// the log, since it sat inside #game), so "busy until" shows on its own
-	// fragment, not on /act's own #game response.
-	_, hud := get(t, c, runURL+"/hud")
-	if !strings.Contains(hud, "busy until") {
-		t.Fatalf("the landed move should leave the founder busy:\n%s", hud)
+	var state map[string]any
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, b := apiGet(t, c, ts.URL+"/api/run/"+runID)
+		if st != 200 {
+			t.Fatalf("GET: %d", st)
+		}
+		if landed, ok := b["busy"].(map[string]any); ok {
+			if _, hasUntil := landed["until_min"]; hasUntil {
+				state = b
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if state == nil {
+		t.Fatal("move never landed within 5s")
+	}
+	beats, _ := state["beats"].([]any)
+	last, _ := beats[len(beats)-1].(map[string]any)
+	if act, _ := last["action"].(string); !strings.Contains(act, "Tell my father") {
+		t.Fatalf("act failed, last beat: %v", last)
+	}
+	if dev, _ := state["dev"].(map[string]any); dev == nil || dev["raw"] == "" {
+		t.Fatalf("dev mode should expose the raw model output: %v", state["dev"])
+	}
+	// The landed move should leave the founder busy.
+	if busy, _ := state["busy"].(map[string]any); busy == nil || busy["until_min"] == nil {
+		t.Fatalf("the landed move should leave the founder busy: %v", state["busy"])
 	}
 
 	// Money hidden until pinned; checking the bank is allowed even mid-move
 	// (docs/GAME_SCREEN.md §3.4: opening an app is one of the things a busy
 	// founder can still do).
-	if strings.Contains(body, "money <b>") {
+	if state["money"] != nil {
 		t.Fatal("money shown without pin")
 	}
-	_, body = post(t, c, runURL+"/balance", nil, true)
-	if !strings.Contains(body, "₹6,00,000") {
-		t.Fatalf("balance check wrong:\n%s", body)
+	balStatus, balState := apiPost(t, c, ts.URL+"/api/run/"+runID+"/balance", map[string]any{})
+	if balStatus != 200 {
+		t.Fatalf("balance: %d %v", balStatus, balState)
 	}
-	_, body = post(t, c, runURL+"/pin", nil, true)
-	if !strings.Contains(body, "money <b>₹6,00,000</b>") {
-		t.Fatalf("pin failed:\n%s", body)
+	balBeats, _ := balState["beats"].([]any)
+	balLast, _ := balBeats[len(balBeats)-1].(map[string]any)
+	if setup, _ := balLast["setup"].(string); !strings.Contains(setup, "₹6,00,000") {
+		t.Fatalf("balance check wrong, last beat: %v", balLast)
+	}
+	pinStatus, pinState := apiPost(t, c, ts.URL+"/api/run/"+runID+"/pin", map[string]any{"key": "money", "pinned": true})
+	if pinStatus != 200 {
+		t.Fatalf("pin: %d %v", pinStatus, pinState)
+	}
+	if money, ok := pinState["money"].(float64); !ok || int64(money) != 600000 {
+		t.Fatalf("pin failed, money = %v", pinState["money"])
 	}
 
 	// Notepad tool: add a note, set a reminder.
-	_, body = post(t, c, runURL+"/tool/notepad/notepad", url.Values{"input": {"call the CA"}}, true)
-	if !strings.Contains(body, "call the CA") {
-		t.Fatalf("notepad add failed:\n%s", body)
+	_, toolResp := apiPost(t, c, ts.URL+"/api/run/"+runID+"/tool", map[string]any{"plugin": "notepad", "tool": "notepad", "input": "call the CA"})
+	if html, _ := toolResp["html"].(string); !strings.Contains(html, "call the CA") {
+		t.Fatalf("notepad add failed: %v", toolResp)
 	}
-	_, body = post(t, c, runURL+"/tool/notepad/notepad", url.Values{"input": {"remind 1: chase the agency"}}, true)
-	if !strings.Contains(body, "Reminder set for day 1") {
-		t.Fatalf("reminder failed:\n%s", body)
+	_, remindResp := apiPost(t, c, ts.URL+"/api/run/"+runID+"/tool", map[string]any{"plugin": "notepad", "tool": "notepad", "input": "remind 1: chase the agency"})
+	if txt, _ := remindResp["text"].(string); !strings.Contains(txt, "Reminder set for day 1") {
+		t.Fatalf("reminder failed: %v", remindResp)
 	}
 
 	// Advance the clock two days: reminder fires, notepad metric appears.
 	g.Now = func() int64 { return 1_000_000 + 2*10_000 }
-	_, body = get(t, c, runURL+"/classic")
-	if !strings.Contains(body, "Reminder you set: chase the agency") {
-		t.Fatalf("reminder did not fire:\n%s", body)
+	_, state = apiGet(t, c, ts.URL+"/api/run/"+runID)
+	if day, _ := state["day"].(float64); day != 2 {
+		t.Fatalf("clock did not advance: day=%v", state["day"])
 	}
-	if !strings.Contains(body, "Day <b>2</b>") {
-		t.Fatalf("clock did not advance:\n%s", body)
+	foundReminder := false
+	for _, b := range state["beats"].([]any) {
+		bm := b.(map[string]any)
+		if bm["kind"] == "arrival" && strings.Contains(fmt.Sprint(bm["setup"]), "Reminder you set: chase the agency") {
+			foundReminder = true
+		}
+	}
+	if !foundReminder {
+		t.Fatalf("reminder did not fire:\n%v", state["beats"])
 	}
 
-	// Let a paper go; the engine remembers.
-	m = regexp.MustCompile(`/todo/(t\d+)/dismiss`).FindStringSubmatch(body)
-	if m == nil {
-		t.Fatalf("no todo to dismiss:\n%s", body)
+	// Let a paper go; the engine remembers. Two papers exist by now (the
+	// model's own "Follow up…" from the first move, and the reminder's own
+	// arrival) — pick whichever is still open (unread/read), the same as
+	// the classic view's per-message "let it go" button only ever showed
+	// for one that hadn't already expired to missed.
+	var paperID string
+	for _, item := range state["inbox"].([]any) {
+		im := item.(map[string]any)
+		if im["channel"] == "paper" && (im["state"] == "unread" || im["state"] == "read") {
+			paperID = im["id"].(string)
+			break
+		}
 	}
-	post(t, c, runURL+"/todo/"+m[1]+"/dismiss", nil, true)
-	rec, _ := g.Store.GetRun(context.Background(), strings.TrimPrefix(runURL, ts.URL+"/run/"))
+	if paperID == "" {
+		t.Fatalf("no paper to let go:\n%v", state["inbox"])
+	}
+	todoStatus, todoBody := apiPost(t, c, ts.URL+"/api/run/"+runID+"/todo", map[string]any{"id": paperID, "action": "let_go"})
+	if todoStatus != 200 {
+		t.Fatalf("let_go: %d %v", todoStatus, todoBody)
+	}
+	rec, _ := g.Store.GetRun(context.Background(), runID)
 	if len(rec.Run.Missed) == 0 {
 		t.Fatal("dismissed todo not recorded as missed")
 	}
@@ -194,14 +249,16 @@ func TestWholeLoop(t *testing.T) {
 	}
 
 	// Exit; only the founder can.
-	resp, _ = c.PostForm(runURL+"/exit", url.Values{"kind": {"walked_away"}, "note": {"not yet"}})
-	b, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if !strings.Contains(string(b), "Run over") || !strings.Contains(string(b), "walked_away on day 2") {
-		t.Fatalf("exit page wrong:\n%s", b)
+	exitStatus, exitState := apiPost(t, c, ts.URL+"/api/run/"+runID+"/exit", map[string]any{"type": "walked_away", "note": "not yet"})
+	if exitStatus != 200 {
+		t.Fatalf("exit: %d %v", exitStatus, exitState)
 	}
-	if code, _ := post(t, c, runURL+"/act", url.Values{"action": {"anything"}}, true); code != 400 {
-		t.Fatalf("exited run still accepts actions: %d", code)
+	exit, _ := exitState["exit"].(map[string]any)
+	if exit == nil || exit["type"] != "walked_away" || exit["day"].(float64) != 2 {
+		t.Fatalf("exit state wrong: %v", exit)
+	}
+	if actStatus2, _ := apiPost(t, c, ts.URL+"/api/run/"+runID+"/act", map[string]any{"text": "anything"}); actStatus2 != http.StatusConflict {
+		t.Fatalf("exited run still accepts actions: %d", actStatus2)
 	}
 
 	// A different user cannot see this run.
@@ -214,118 +271,44 @@ func TestWholeLoop(t *testing.T) {
 	}
 }
 
-// TestClassicHUDTopBarPauseAndPoll is the fix for a finding: the day/time/
-// energy HUD sits at the top of the classic screen, above the log, with
-// Pause/Resume and a cups line that stays hidden until there is a cup, and
-// its own poll route keeps the run's `seen` presence current.
-func TestClassicHUDTopBarPauseAndPoll(t *testing.T) {
+// TestAPICupsHiddenAtZeroShownAfterOne is the fix for a finding: the cups
+// line used to be unconditional, always reading "0 cups today" even before
+// the first one.
+func TestAPICupsHiddenAtZeroShownAfterOne(t *testing.T) {
 	ts, _ := newTestServer(t)
 	defer ts.Close()
 	c := client(t)
+	apiLogin(t, ts.URL, c, "hud@example.com")
+	runID := apiStartRun(t, ts.URL, c, "10000")
 
-	_, body := post(t, c, ts.URL+"/login", url.Values{"email": {"hud@example.com"}}, false)
-	m := regexp.MustCompile(`href="(` + regexp.QuoteMeta(ts.URL) + `/login/[a-f0-9]+)"`).FindStringSubmatch(body)
-	if m == nil {
-		t.Fatalf("no magic link in page:\n%s", body)
-	}
-	get(t, c, m[1])
-	post(t, c, ts.URL+"/settings", url.Values{"base_url": {"http://fake"}, "model": {"fake"}, "api_key": {"sk-secret"}}, false)
-
-	resp, err := c.PostForm(ts.URL+"/new", url.Values{
-		"job": {"backend dev"}, "idea": {"A HUD"}, "technical": {"yes"},
-		"age": {"30"}, "marital": {"single"}, "kids": {"none"}, "savings": {"1,00,000"},
-		"time_scale_ms": {"10000"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runURL := resp.Request.URL.String()
-	resp.Body.Close()
-
-	// The classic view moved to its own /classic path (milestone 3: GET
-	// /run/{id} itself now serves the new screen).
-	code, body := get(t, c, runURL+"/classic")
-	if code != 200 {
-		t.Fatalf("run page: %d", code)
-	}
-	if hudAt, logAt := strings.Index(body, `id="hud"`), strings.Index(body, `class="log"`); hudAt < 0 || logAt < 0 || hudAt > logAt {
-		t.Fatalf("HUD is not above the log:\n%s", body)
-	}
-	// The HUD must sit outside #game (finding): nested inside it, the sticky
-	// bar scrolled away with #game once the page grew past a phone screen,
-	// since a sticky element can't stay pinned once its own container has
-	// scrolled out of view.
-	if hudAt, gameAt := strings.Index(body, `id="hud"`), strings.Index(body, `id="game"`); gameAt < 0 || hudAt > gameAt {
-		t.Fatalf("HUD is not outside #game:\n%s", body)
-	}
-	if strings.Contains(body, "cups today") {
-		t.Fatal("cups line should be hidden at zero cups")
-	}
-	if strings.Contains(body, "that took a slot") {
-		t.Fatal("leftover slot copy")
-	}
-	if !strings.Contains(body, ">Pause<") {
-		t.Fatalf("expected a Pause control in the HUD:\n%s", body)
+	_, state := apiGet(t, c, ts.URL+"/api/run/"+runID)
+	body, _ := state["body"].(map[string]any)
+	if cups, _ := body["cups"].(float64); cups != 0 {
+		t.Fatalf("a fresh run should have 0 cups, got %v", body["cups"])
 	}
 
-	// A cup shows the count once there is one (finding: the cups line was
-	// unconditional before, always reading "0 cups today"). The HUD lives
-	// outside #game (finding: it used to scroll away with the log, since it
-	// sat inside #game), so it's checked on its own fragment, not on the
-	// action's own #game response.
-	post(t, c, runURL+"/coffee", nil, true)
-	_, body = get(t, c, runURL+"/hud")
-	if !strings.Contains(body, "1 cup today") {
-		t.Fatalf("cup not shown:\n%s", body)
+	status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/coffee", map[string]any{})
+	if status != 200 {
+		t.Fatalf("coffee: %d", status)
 	}
-
-	// Pause, then Resume, through the classic routes (finding).
-	post(t, c, runURL+"/pause", nil, true)
-	_, body = get(t, c, runURL+"/hud")
-	if !strings.Contains(body, ">Resume<") {
-		t.Fatalf("pause did not flip the control:\n%s", body)
-	}
-	post(t, c, runURL+"/resume", nil, true)
-	_, body = get(t, c, runURL+"/hud")
-	if !strings.Contains(body, ">Pause<") {
-		t.Fatalf("resume did not flip the control back:\n%s", body)
-	}
-
-	// The HUD's own poll route renders just the fragment (finding, presence).
-	code, body = get(t, c, runURL+"/hud")
-	if code != 200 || !strings.Contains(body, `id="hud"`) {
-		t.Fatalf("hud poll: %d\n%s", code, body)
+	body, _ = state["body"].(map[string]any)
+	if cups, _ := body["cups"].(float64); cups != 1 {
+		t.Fatalf("cup not shown: %v", body)
 	}
 }
 
-// TestHUDShowsRingingCallAndAnswers is the fix for a finding: a present
-// player only ever saw the HUD's own 5s poll auto-refresh; #game (which held
-// the ringing call itself and its Answer button) never did, so a call could
-// ring out and be missed while the player sat right there.
-func TestHUDShowsRingingCallAndAnswers(t *testing.T) {
+// TestAPIRingingCallVisibleAndAnswerable is the fix for a finding: a present
+// player only ever saw the classic HUD's own 5s poll auto-refresh; #game
+// (which held the ringing call itself and its Answer button) never did, so a
+// call could ring out and be missed while the player sat right there. Ported
+// to the JSON API: a ringing call's question is visible before pickup (the
+// one live-ask exception, §13), and answering stops it ringing.
+func TestAPIRingingCallVisibleAndAnswerable(t *testing.T) {
 	ts, g := newTestServer(t)
 	defer ts.Close()
 	c := client(t)
-
-	_, body := post(t, c, ts.URL+"/login", url.Values{"email": {"ringing@example.com"}}, false)
-	m := regexp.MustCompile(`href="(` + regexp.QuoteMeta(ts.URL) + `/login/[a-f0-9]+)"`).FindStringSubmatch(body)
-	if m == nil {
-		t.Fatalf("no magic link in page:\n%s", body)
-	}
-	get(t, c, m[1])
-	post(t, c, ts.URL+"/settings", url.Values{"base_url": {"http://fake"}, "model": {"fake"}, "api_key": {"sk-secret"}}, false)
-
-	resp, err := c.PostForm(ts.URL+"/new", url.Values{
-		"job": {"backend dev"}, "idea": {"A ringing phone"}, "technical": {"yes"},
-		"age": {"30"}, "marital": {"single"}, "kids": {"none"}, "savings": {"1,00,000"},
-		"time_scale_ms": {"10000"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runURL := resp.Request.URL.String()
-	resp.Body.Close()
-	runID := strings.TrimPrefix(runURL, ts.URL+"/run/")
+	apiLogin(t, ts.URL, c, "ringing@example.com")
+	runID := apiStartRun(t, ts.URL, c, "10000")
 
 	ctx := context.Background()
 	rec, err := g.Store.GetRun(ctx, runID)
@@ -345,51 +328,46 @@ func TestHUDShowsRingingCallAndAnswers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, hud := get(t, c, runURL+"/hud")
-	if !strings.Contains(hud, "Amma") || !strings.Contains(hud, "calling") || !strings.Contains(hud, "Pick up") {
-		t.Fatalf("HUD should show the ringing call with an answerable button:\n%s", hud)
+	_, state := apiGet(t, c, ts.URL+"/api/run/"+runID)
+	call := findInboxMessage(state, "call")
+	if call == nil || call["from"] != "Amma" || call["state"] != "unread" {
+		t.Fatalf("the ringing call should be visible, named, and still ringing: %v", call)
+	}
+	if _, ok := call["ask"]; !ok {
+		t.Fatalf("a ringing call needs its ask exposed (the Accept button's minutes, §7.5): %v", call)
 	}
 
-	code, _ := post(t, c, runURL+"/answer", url.Values{"id": {"t0"}, "choice": {"accept"}}, true)
-	if code != 200 {
-		t.Fatalf("answering the call from the HUD's own button: %d", code)
+	status, body := apiPost(t, c, ts.URL+"/api/run/"+runID+"/answer", map[string]any{"id": call["id"], "choice": "pickup"})
+	if status != 200 {
+		t.Fatalf("picking up the call: %d %v", status, body)
 	}
-	_, hud = get(t, c, runURL+"/hud")
-	if strings.Contains(hud, "calling") {
-		t.Fatalf("an answered call should stop ringing in the HUD:\n%s", hud)
+	_, state = apiGet(t, c, ts.URL+"/api/run/"+runID)
+	call = findInboxMessage(state, "call")
+	if call == nil || call["state"] == "unread" {
+		t.Fatalf("an answered call should stop ringing: %v", call)
 	}
 }
 
-// TestClassicAddToWhiteboardFromInboxItem is the fix for two findings: the
-// classic "add to whiteboard" button posts op=add and src with no text, and
-// the classic handler used to pass that empty text straight through and
-// always 400 (htmx does not swap a 4xx, so the button silently did nothing);
-// and the derived line used to fall back to a game-written "Follow up"
-// rather than leaving genuinely nothing to say as nothing.
-func TestClassicAddToWhiteboardFromInboxItem(t *testing.T) {
+func findInboxMessage(state map[string]any, channel string) map[string]any {
+	for _, item := range state["inbox"].([]any) {
+		m := item.(map[string]any)
+		if m["channel"] == channel {
+			return m
+		}
+	}
+	return nil
+}
+
+// TestAPIWhiteboardAddFromInboxItem is the fix for two findings: the "add to
+// whiteboard" button posts op=add and src with no text, and the derived line
+// used to fall back to a game-written "Follow up" rather than leaving
+// genuinely nothing to say as nothing.
+func TestAPIWhiteboardAddFromInboxItem(t *testing.T) {
 	ts, g := newTestServer(t)
 	defer ts.Close()
 	c := client(t)
-
-	_, body := post(t, c, ts.URL+"/login", url.Values{"email": {"board@example.com"}}, false)
-	m := regexp.MustCompile(`href="(` + regexp.QuoteMeta(ts.URL) + `/login/[a-f0-9]+)"`).FindStringSubmatch(body)
-	if m == nil {
-		t.Fatalf("no magic link in page:\n%s", body)
-	}
-	get(t, c, m[1])
-	post(t, c, ts.URL+"/settings", url.Values{"base_url": {"http://fake"}, "model": {"fake"}, "api_key": {"sk-secret"}}, false)
-
-	resp, err := c.PostForm(ts.URL+"/new", url.Values{
-		"job": {"backend dev"}, "idea": {"A whiteboard"}, "technical": {"yes"},
-		"age": {"30"}, "marital": {"single"}, "kids": {"none"}, "savings": {"1,00,000"},
-		"time_scale_ms": {"10000"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runURL := resp.Request.URL.String()
-	resp.Body.Close()
-	runID := strings.TrimPrefix(runURL, ts.URL+"/run/")
+	apiLogin(t, ts.URL, c, "board@example.com")
+	runID := apiStartRun(t, ts.URL, c, "10000")
 
 	ctx := context.Background()
 	rec, err := g.Store.GetRun(ctx, runID)
@@ -407,28 +385,31 @@ func TestClassicAddToWhiteboardFromInboxItem(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	code, body := post(t, c, runURL+"/board", url.Values{"op": {"add"}, "src": {"t0"}}, true)
-	if code != 200 {
-		t.Fatalf("add to whiteboard from an inbox item: %d\n%s", code, body)
+	status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/board", map[string]any{"op": "add", "src": "t0"})
+	if status != 200 {
+		t.Fatalf("add to whiteboard from an inbox item: %d %v", status, state)
 	}
-	if !strings.Contains(body, "Landlord · Rent") {
-		t.Fatalf("whiteboard line should be derived from the sender and subject, got:\n%s", body)
+	board, _ := state["board"].([]any)
+	if len(board) == 0 {
+		t.Fatalf("no whiteboard line added: %v", state)
 	}
-	if !strings.Contains(body, "· by "+rec.Run.Weekday(due).String()[:3]+" ") {
-		t.Fatalf("whiteboard due line should name the weekday, got:\n%s", body)
+	item, _ := board[len(board)-1].(map[string]any)
+	text, _ := item["text"].(string)
+	if !strings.Contains(text, "Landlord · Rent") {
+		t.Fatalf("whiteboard line should be derived from the sender and subject, got %q", text)
 	}
-	if strings.Contains(body, "Follow up") {
-		t.Fatalf("whiteboard should never write placeholder text:\n%s", body)
+	if !strings.Contains(text, "· by "+rec.Run.Weekday(due).String()[:3]+" ") {
+		t.Fatalf("whiteboard due line should name the weekday, got %q", text)
 	}
-	if strings.Contains(body, "add a line") {
-		t.Fatalf("the whiteboard's own add box should carry no placeholder copy:\n%s", body)
+	if strings.Contains(text, "Follow up") {
+		t.Fatalf("whiteboard should never write placeholder text, got %q", text)
 	}
 
 	// A message with nothing to derive a line from stays a rejection, not a
 	// fabricated line.
-	code, _ = post(t, c, runURL+"/board", url.Values{"op": {"add"}, "src": {"t1"}}, true)
-	if code != http.StatusBadRequest {
-		t.Fatalf("adding from a sender-less unopened paper should be refused, got %d", code)
+	status2, _ := apiPost(t, c, ts.URL+"/api/run/"+runID+"/board", map[string]any{"op": "add", "src": "t1"})
+	if status2 != http.StatusBadRequest {
+		t.Fatalf("adding from a sender-less unopened paper should be refused, got %d", status2)
 	}
 }
 

@@ -13,7 +13,7 @@ These drive every implementation choice. When in doubt, re-read these.
 1. **The game never tells you what to do.** No "incorporate now?" prompts, no "time to launch" cards. The player must think of actions themselves, the way a real founder must.
 2. **No grading, no right answers.** Each choice shows pros and cons. The player lives with consequences. There is no score.
 3. **Non-deterministic outcomes.** The same decision plays out differently for different players (and different runs). Nobody should be able to memorise a correct path.
-4. **Time and attention are currencies, not just money.** Doing it yourself saves cash and burns weeks. Every day has limited slots.
+4. **Time and energy are currencies, not just money.** Doing it yourself saves cash and burns weeks. The day is continuous, not sliced into slots: every action costs minutes and energy, tiredness and the hour make both dearer, and only sleep recovers fully (see `docs/GAME_SCREEN.md`).
 5. **The engine remembers everything; the player might not.** Ignored calls, unticked compliance items, skipped decisions all persist in hidden state and resurface later as events.
 6. **Some walls are imaginary.** The game may let the player believe a blocker is real (e.g. "you need a company to get a payment gateway") when it isn't. Finding out costs time.
 7. **Skipping is a default, not a shortcut.** Players can fast-forward decisions, but the engine picks a default for them and the consequences still land.

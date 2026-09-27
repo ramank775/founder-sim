@@ -106,14 +106,38 @@ func TestTurnThroughBridgeToLocalModel(t *testing.T) {
 	}
 	runURL := resp.Request.URL.String()
 	resp.Body.Close()
-	code, body := post(t, c, runURL+"/act", url.Values{"action": {"build a landing page"}}, true)
-	if code != 200 || !strings.Contains(body, "Narrated on your own GPU.") {
-		t.Fatalf("turn through bridge failed: %d\n%s", code, body)
+	runID := strings.TrimPrefix(runURL, ts.URL+"/run/")
+	actStatus, actBody := apiPost(t, c, ts.URL+"/api/run/"+runID+"/act", map[string]any{"text": "build a landing page"})
+	if actStatus != http.StatusAccepted {
+		t.Fatalf("act through bridge: expected 202, got %d: %v", actStatus, actBody)
+	}
+	var state map[string]any
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, b := apiGet(t, c, ts.URL+"/api/run/"+runID)
+		if st != 200 {
+			t.Fatalf("GET: %d", st)
+		}
+		if landed, ok := b["busy"].(map[string]any); ok {
+			if _, hasUntil := landed["until_min"]; hasUntil {
+				state = b
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if state == nil {
+		t.Fatal("turn through bridge never landed within 5s")
+	}
+	beats, _ := state["beats"].([]any)
+	last, _ := beats[len(beats)-1].(map[string]any)
+	if setup, _ := last["setup"].(string); !strings.Contains(setup, "Narrated on your own GPU.") {
+		t.Fatalf("turn through bridge failed, last beat: %v", last)
 	}
 	if hits < 3 { // probe + classify + turn
 		t.Fatalf("local model hit %d times, expected >= 3", hits)
 	}
-	rec, _ := g.Store.GetRun(context.Background(), strings.TrimPrefix(runURL, ts.URL+"/run/"))
+	rec, _ := g.Store.GetRun(context.Background(), runID)
 	if rec.Run.Player.Segment != "b2c" {
 		t.Fatalf("classification did not come from the local model: %s", rec.Run.Player.Segment)
 	}
@@ -125,7 +149,25 @@ func TestTurnThroughBridgeToLocalModel(t *testing.T) {
 	post(t, c, ts.URL+"/settings/bridge-token", url.Values{"revoke": {"1"}}, false)
 	srv.Hub.StaleAfter = time.Millisecond
 	time.Sleep(5 * time.Millisecond)
-	if code, body := post(t, c, runURL+"/act", url.Values{"action": {"anything"}}, true); code != 400 || !strings.Contains(body, "not connected") {
-		t.Fatalf("expected a clean 'bridge not connected' failure, got %d\n%s", code, body)
+	status, body2 := apiPost(t, c, ts.URL+"/api/run/"+runID+"/act", map[string]any{"text": "anything"})
+	if status != http.StatusAccepted {
+		t.Fatalf("act while the bridge is down: expected 202, got %d: %v", status, body2)
+	}
+	// The model call itself fails once the goroutine actually reaches it;
+	// poll busy.error the same way every other async-failure check does.
+	var failErr string
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, b := apiGet(t, c, ts.URL+"/api/run/"+runID)
+		if busy, ok := b["busy"].(map[string]any); ok {
+			if e, _ := busy["error"].(string); e != "" {
+				failErr = e
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(failErr, "not connected") {
+		t.Fatalf("expected a clean 'bridge not connected' failure, got %q", failErr)
 	}
 }

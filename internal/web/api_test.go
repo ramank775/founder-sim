@@ -92,14 +92,13 @@ func apiPost(t *testing.T, c *http.Client, u string, body any) (int, map[string]
 	return resp.StatusCode, v
 }
 
-// ---------- the classic view and static assets ----------
+// ---------- the game screen and static assets ----------
 
-// TestNewScreenAndClassicRoutesServed: on this branch (milestone 3) GET
-// /run/{id} serves the new screen again (docs/GAME_SCREEN.md §14 milestone
-// 3's build order: "GET /run/{id} renders templates/game.html again"), and
-// the classic, server-rendered view moves to its own /classic path, kept at
-// parity until the new screen catches up and this whole view is deleted.
-func TestNewScreenAndClassicRoutesServed(t *testing.T) {
+// TestGameScreenServedAndClassicViewGone: GET /run/{id} serves the game
+// screen (docs/GAME_SCREEN.md §7) and only the game screen — the classic,
+// server-rendered view and its htmx assets are deleted, not just unrouted
+// (docs/GAME_SCREEN.md §14 milestone 3's build order).
+func TestGameScreenServedAndClassicViewGone(t *testing.T) {
 	ts, _ := newTestServer(t)
 	defer ts.Close()
 	c := client(t)
@@ -111,21 +110,17 @@ func TestNewScreenAndClassicRoutesServed(t *testing.T) {
 		t.Fatalf("GET /run/{id}: %d", status)
 	}
 	if !strings.Contains(body, `data-run="`+runID+`"`) {
-		t.Fatalf("GET /run/{id} did not serve the new screen:\n%s", body)
+		t.Fatalf("GET /run/{id} did not serve the game screen:\n%s", body)
 	}
 	if strings.Contains(body, `hx-post="/run/`+runID+`/act"`) {
-		t.Fatalf("GET /run/{id} served the classic view's form, not the new screen:\n%s", body)
+		t.Fatalf("GET /run/{id} served the classic view's form, not the game screen:\n%s", body)
 	}
 
-	status, classicBody := apiGetRaw(t, c, ts.URL+"/run/"+runID+"/classic")
-	if status != 200 {
-		t.Fatalf("GET /run/{id}/classic: %d", status)
+	if status, _ := apiGetRaw(t, c, ts.URL+"/run/"+runID+"/classic"); status != 404 {
+		t.Fatalf("GET /run/{id}/classic: expected 404 (the classic view is deleted), got %d", status)
 	}
-	if strings.Contains(classicBody, `data-run="`+runID+`"`) {
-		t.Fatalf("GET /run/{id}/classic served the new screen, not the classic view:\n%s", classicBody)
-	}
-	if !strings.Contains(classicBody, `hx-post="/run/`+runID+`/act"`) {
-		t.Fatalf("classic view missing the move form:\n%s", classicBody)
+	if status, _ := apiGetRaw(t, c, ts.URL+"/static/htmx.min.js"); status != 404 {
+		t.Fatalf("GET /static/htmx.min.js: expected 404 (htmx is deleted), got %d", status)
 	}
 
 	resp, err := c.Get(ts.URL + "/static/vendor/preact.module.js")
@@ -258,9 +253,15 @@ func (c *blockingClient) Complete(ctx context.Context, req llm.Request) (llm.Res
 	return c.inner.Complete(ctx, req)
 }
 
-// ---------- classic view must not race an in-flight async move (§8) ----------
+// ---------- a second act must not race one whose model call is still in flight (§8) ----------
 
-func TestClassicTurnRefusesWhileAsyncActInFlight(t *testing.T) {
+// TestAPIActRefusesSecondWhileModelCallInFlight holds the first move's model
+// call open with a blockingClient (the default fake answers too fast for the
+// race window to be reliable) and checks a second act is refused — not just
+// once the first has landed and left Busy set (TestAPIActLandsAndRefusesSecondWhileBusy),
+// but while the model is still thinking — and that releasing it lands
+// exactly one move.
+func TestAPIActRefusesSecondWhileModelCallInFlight(t *testing.T) {
 	release := make(chan struct{})
 	var bc *blockingClient
 	ts, g := newTestServerClient(t, func(llm.Config) llm.Client {
@@ -273,20 +274,15 @@ func TestClassicTurnRefusesWhileAsyncActInFlight(t *testing.T) {
 	c := client(t)
 	apiLogin(t, ts.URL, c, "raceclassic@example.com")
 	runID := apiStartRun(t, ts.URL, c, "3600000")
-	runURL := ts.URL + "/run/" + runID
 
-	// Start an async move from the new screen; its model call blocks.
 	status, body := apiPost(t, c, ts.URL+"/api/run/"+runID+"/act", map[string]any{"text": "Call a supplier about pricing"})
 	if status != http.StatusAccepted {
 		t.Fatalf("act: expected 202, got %d: %v", status, body)
 	}
 
-	// The classic view must refuse rather than doing its own unlocked
-	// load-modify-save alongside it (finding: it used to double-spend the
-	// watch and silently lose whichever move saved first).
-	code, classicBody := post(t, c, runURL+"/act", url.Values{"action": {"a second, unrelated move"}}, true)
-	if code != http.StatusBadRequest {
-		t.Fatalf("classic act while an async move is in flight: expected 400, got %d\n%s", code, classicBody)
+	status2, body2 := apiPost(t, c, ts.URL+"/api/run/"+runID+"/act", map[string]any{"text": "a second, unrelated move"})
+	if status2 != http.StatusConflict {
+		t.Fatalf("second act while the first's model call is in flight: expected 409, got %d: %v", status2, body2)
 	}
 
 	close(release)
@@ -313,30 +309,6 @@ func TestClassicTurnRefusesWhileAsyncActInFlight(t *testing.T) {
 	}
 	if rec.Run.Busy == nil {
 		t.Fatal("the one landed move should still be occupying the founder")
-	}
-}
-
-// TestClassicTurnRefusesWhilePaused: a paused run must not let the classic
-// view spend a watch either (finding: it used to ignore pause entirely).
-func TestClassicTurnRefusesWhilePaused(t *testing.T) {
-	ts, _ := newTestServer(t)
-	defer ts.Close()
-	c := client(t)
-	apiLogin(t, ts.URL, c, "classicpause@example.com")
-	runID := apiStartRun(t, ts.URL, c, "3600000")
-	runURL := ts.URL + "/run/" + runID
-
-	if status, _ := apiPost(t, c, ts.URL+"/api/run/"+runID+"/pause", map[string]any{}); status != 200 {
-		t.Fatalf("pause: %d", status)
-	}
-
-	code, body := post(t, c, runURL+"/act", url.Values{"action": {"try to act while paused"}}, true)
-	if code != http.StatusBadRequest {
-		t.Fatalf("classic act while paused: expected 400, got %d\n%s", code, body)
-	}
-
-	if status, state := apiGet(t, c, ts.URL+"/api/run/"+runID); status != 200 || state["busy"] != nil {
-		t.Fatalf("the refused classic act left the founder busy: %v", state)
 	}
 }
 
@@ -470,6 +442,9 @@ func TestAPIPauseBlocksActAndResumePreservesFraction(t *testing.T) {
 	stAct, _ := apiPost(t, c, ts.URL+"/api/run/"+runID+"/act", map[string]any{"text": "try to act while paused"})
 	if stAct != http.StatusConflict {
 		t.Fatalf("act while paused: expected 409, got %d", stAct)
+	}
+	if _, state := apiGet(t, c, ts.URL+"/api/run/"+runID); state["busy"] != nil {
+		t.Fatalf("the refused act while paused left the founder busy: %v", state)
 	}
 
 	// Real (simulated) time passes while paused.

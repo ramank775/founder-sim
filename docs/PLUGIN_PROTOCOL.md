@@ -10,7 +10,7 @@ Programs that interact with Founder Sim only through this protocol are not deriv
 
 1. **Request/response by value.** No callbacks, no shared memory. Assume a network in between, even for built-ins.
 2. **Player's view only.** A plugin receives `engine.PlayerView`, never the hidden checklist, unresolved pending events or missed things. A plugin cannot become a cheat overlay.
-3. **Propose, never mutate.** A plugin returns an `engine.Proposal`. The engine applies only what plugins may do: `todos`, `pending` events, `npcs`, and `metric_set` deltas whose key is namespaced `<plugin-name>.<metric>`. Everything else — money, users, time slots, entity, cap table, build, risk ticks, exit, narration — is rejected and logged.
+3. **Propose, never mutate.** A plugin returns an `engine.Proposal`. The engine applies only what plugins may do: `todos`, `pending` events, `npcs`, and `metric_set` deltas whose key is namespaced `<plugin-name>.<metric>`. Everything else — money, users, time or energy, entity, cap table, build, risk ticks, exit, narration — is rejected and logged.
 4. **State travels with the request.** The engine stores an opaque JSON blob per (run, plugin), ≤ 64 KiB, and sends it on every call as `state`. Return a new `state` to replace it; omit it to keep it. Remote plugins are therefore stateless and restart-safe.
 5. **Every call has a 10-second timeout.** A slow plugin is skipped for that call, not retried.
 6. **Protocol version is declared and checked.** Manifest `protocol_version` must equal `"1"`; mismatches are refused at registration.
