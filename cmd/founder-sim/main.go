@@ -14,6 +14,19 @@
 //	FOUNDER_SIM_FAKE_LLM_DELAY  fake model sleeps this long before answering (Go duration, e.g. 20s);
 //	                            lets the watch's fuse-is-the-wait pacing be seen in dev
 //	FOUNDER_SIM_PLUGINS      comma-separated URLs of remote HTTP plugins to register
+//	FOUNDER_SIM_LLM_BASE_URL, FOUNDER_SIM_LLM_MODEL, FOUNDER_SIM_LLM_API_KEY
+//	                         server default model (an OpenAI-compatible endpoint, e.g. a LiteLLM
+//	                         proxy), tried when a player has no model of their own configured, or
+//	                         when the player's own model fails
+//	FOUNDER_SIM_FAKE_LLM_FALLBACK=1  also fall back to the fake model after the player's and the
+//	                                 server default's models both fail (or are unset); default is
+//	                                 on in -dev, off otherwise
+//	FOUNDER_SIM_ALLOW_LOCAL_AGENTS=1  allow a player's model base URL of "claude-code://" (or
+//	                                  "claude-code://<model>") to run the local `claude` CLI
+//	                                  headless on THIS machine, billed to whoever it is logged in
+//	                                  as here — only for a server you run on your own machine.
+//	                                  Requires -addr to be loopback (e.g. 127.0.0.1:8080): every
+//	                                  logged-in player can trigger this, not just the operator.
 package main
 
 import (
@@ -64,6 +77,20 @@ func serve(args []string) {
 	content := fs.String("content", "./content", "content directory, or a bundle compiled by founder-sim-content")
 	dev := fs.Bool("dev", false, "dev mode: show magic links and raw model output in the UI")
 	_ = fs.Parse(args)
+
+	// FOUNDER_SIM_ALLOW_LOCAL_AGENTS=1 lets any logged-in player run a
+	// subprocess billed to whoever `claude` is logged in as on this
+	// machine (see claudecode.go). That is only ever safe on loopback: any
+	// other -addr is reachable by anyone on the same network, who could
+	// then spend the operator's Claude subscription (and the server
+	// default's LiteLLM key, for players who leave their model unset).
+	if os.Getenv("FOUNDER_SIM_ALLOW_LOCAL_AGENTS") == "1" {
+		if ok, err := localAgentsAddrOK(*addr); err != nil {
+			log.Fatalf("bad -addr %q: %v", *addr, err)
+		} else if !ok {
+			log.Fatalf("FOUNDER_SIM_ALLOW_LOCAL_AGENTS=1 requires a loopback -addr (e.g. -addr 127.0.0.1:8080); refusing to listen on %q, which is reachable by anyone on the network", *addr)
+		}
+	}
 
 	master := os.Getenv("FOUNDER_SIM_MASTER_KEY")
 	if master == "" {
@@ -116,7 +143,27 @@ func serve(args []string) {
 		base.Merge(pack)
 	}
 
-	newClient := func(cfg llm.Config) llm.Client { return llm.NewOpenAICompat(cfg) }
+	// Server default + fallback chain: a player's own configured model is
+	// tried first, then this default (if FOUNDER_SIM_LLM_BASE_URL/MODEL are
+	// set — e.g. Raman's LiteLLM proxy), then, only when fakeFallback is
+	// true, the fake model. See internal/llm/fallback.go.
+	defaultCfg, err := llm.ConfigFromEnv()
+	if err != nil {
+		if os.Getenv("FOUNDER_SIM_LLM_BASE_URL") != "" {
+			// A base URL was given but ConfigFromEnv still rejected it (e.g.
+			// FOUNDER_SIM_LLM_MODEL missing for a non-claude-code endpoint):
+			// that is a typo to fix, not a "no default configured" no-op —
+			// dropping it silently here left the fallback the operator
+			// thought they had never exist (finding).
+			log.Fatalf("server default model: %v", err)
+		}
+		defaultCfg = llm.Config{} // not configured at all; BuildClient just skips it
+	}
+	fakeFallback := *dev
+	if v := os.Getenv("FOUNDER_SIM_FAKE_LLM_FALLBACK"); v != "" {
+		fakeFallback = v == "1"
+	}
+	newClient := func(cfg llm.Config) llm.Client { return llm.BuildClient(cfg, defaultCfg, fakeFallback) }
 	if os.Getenv("FOUNDER_SIM_FAKE_LLM") == "1" {
 		var fakeDelay time.Duration
 		if s := os.Getenv("FOUNDER_SIM_FAKE_LLM_DELAY"); s != "" {
@@ -151,6 +198,20 @@ func serve(args []string) {
 	log.Printf("founder-sim listening on %s (data=%s, plugins=%d, dev=%v)", *addr, *data, len(reg.Manifests()), *dev)
 	hs := &http.Server{Addr: *addr, Handler: srv, ReadHeaderTimeout: 10 * time.Second}
 	log.Fatal(hs.ListenAndServe())
+}
+
+// localAgentsAddrOK reports whether addr is loopback-only: the one binding
+// FOUNDER_SIM_ALLOW_LOCAL_AGENTS=1 may safely be served on.
+func localAgentsAddrOK(addr string) (bool, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false, err
+	}
+	if host == "localhost" {
+		return true, nil
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback(), nil
 }
 
 func mustRegister(ctx context.Context, reg *plugin.Registry, p plugin.Plugin) {

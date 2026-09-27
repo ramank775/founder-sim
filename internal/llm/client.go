@@ -142,6 +142,14 @@ func (c *OpenAICompat) Complete(ctx context.Context, req Request) (Response, err
 // Probe checks the endpoint answers and whether it honours JSON mode.
 // Returns a corrected Config.
 func Probe(ctx context.Context, cfg Config) (Config, error) {
+	if IsClaudeCode(cfg.BaseURL) {
+		// Not an HTTP endpoint: NewOpenAICompat would POST to
+		// "claude-code:///chat/completions" and always fail, even when the
+		// opt-in is set and it would work fine at play time. Just check the
+		// opt-in guard the real call would hit.
+		_, err := NewClaudeCode(cfg)
+		return cfg, err
+	}
 	c := NewOpenAICompat(cfg)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -224,8 +232,13 @@ func ConfigFromEnv() (Config, error) {
 		APIKey:   os.Getenv("FOUNDER_SIM_LLM_API_KEY"),
 		JSONMode: os.Getenv("FOUNDER_SIM_LLM_JSON_MODE") == "1",
 	}
-	if cfg.BaseURL == "" || cfg.Model == "" {
+	if cfg.BaseURL == "" {
 		return cfg, errors.New("set FOUNDER_SIM_LLM_BASE_URL and FOUNDER_SIM_LLM_MODEL (and FOUNDER_SIM_LLM_API_KEY if needed)")
+	}
+	// The model is optional for claude-code://<model>, same as everywhere
+	// else that base URL is accepted (NewClaudeCode).
+	if cfg.Model == "" && !IsClaudeCode(cfg.BaseURL) {
+		return cfg, errors.New("set FOUNDER_SIM_LLM_MODEL (and FOUNDER_SIM_LLM_API_KEY if needed)")
 	}
 	return cfg, nil
 }
