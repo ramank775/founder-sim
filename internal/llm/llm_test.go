@@ -48,6 +48,32 @@ func TestExtractJSON(t *testing.T) {
 	}
 }
 
+// TestConfigFromEnvModelOptionalForClaudeCode: FOUNDER_SIM_LLM_MODEL is
+// required for an ordinary OpenAI-compatible server default, but claude-code://
+// accepts no model the same way NewClaudeCode does, so a server default of
+// bare "claude-code://" (relying on Claude Code's own default model) must
+// not be rejected (finding).
+func TestConfigFromEnvModelOptionalForClaudeCode(t *testing.T) {
+	t.Setenv("FOUNDER_SIM_LLM_BASE_URL", "claude-code://")
+	t.Setenv("FOUNDER_SIM_LLM_MODEL", "")
+	t.Setenv("FOUNDER_SIM_LLM_API_KEY", "")
+	if _, err := ConfigFromEnv(); err != nil {
+		t.Fatalf("claude-code:// with no model should be accepted, got %v", err)
+	}
+}
+
+// TestConfigFromEnvRequiresModelOtherwise: a non-claude-code base URL with
+// no model set is a misconfiguration, not "nothing configured" — the
+// caller (cmd/founder-sim's serve) relies on this error to fail loudly
+// instead of silently dropping the server default (finding).
+func TestConfigFromEnvRequiresModelOtherwise(t *testing.T) {
+	t.Setenv("FOUNDER_SIM_LLM_BASE_URL", "https://litellm.internal:4000")
+	t.Setenv("FOUNDER_SIM_LLM_MODEL", "")
+	if _, err := ConfigFromEnv(); err == nil {
+		t.Fatal("expected an error for a base URL with no model")
+	}
+}
+
 func TestParseProposalRejectsGarbage(t *testing.T) {
 	if _, err := ParseProposal(`{"todos":["x"]}`); err == nil {
 		t.Fatal("proposal without narration or outcomes should fail")
