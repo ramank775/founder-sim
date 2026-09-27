@@ -322,7 +322,7 @@ select {
   /* The arrival banner is a <button> now (finding), reset to look like the
      plain card it always has. */
   border: none;
-  width: 100%;
+  width: calc(100% - 24px); /* the side margins, or it overflows the phone */
   font: inherit;
   text-align: left;
   cursor: pointer;
@@ -642,14 +642,23 @@ select {
   background: var(--warn);
 }
 .today-now::after {
+  /* Inside the strip (finding: -16px here, plus .today-now's own -4px,
+     floated the label 20px above the track — right where the TODAY
+     heading sits whenever "now" falls near midnight, at the track's own
+     left edge). 3px sits it just inside the track's top instead. */
   content: "now";
   position: absolute;
-  top: -16px;
+  top: 3px;
   left: 50%;
   transform: translateX(-50%);
   font-size: 9px;
   color: var(--warn);
   font-weight: 700;
+  /* Legible over an office/work block and over its own line. */
+  background: var(--paper-deep);
+  border-radius: 3px;
+  padding: 0 2px;
+  line-height: 11px;
 }
 .today-pins {
   position: relative;
@@ -1602,11 +1611,11 @@ dialog.drawer-dialog .sheet-panel {
 }
 
 /* ---------- dev panel (only rendered with data-dev) ---------- */
+/* A normal flex child of .tb-row1, beside Pause, not floated over it
+   (finding: an absolutely-positioned top-right badge landed on Pause,
+   which shares that same corner). */
 .dev-btn {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  z-index: 45;
+  flex: 0 0 auto;
   background: rgba(0, 0, 0, 0.5);
   color: #fff;
   border: none;

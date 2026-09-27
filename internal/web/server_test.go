@@ -413,6 +413,57 @@ func TestAPIWhiteboardAddFromInboxItem(t *testing.T) {
 	}
 }
 
+// TestAPIWhiteboardAddFromInboxItemFallsBackToAskOrText is the fix for a
+// finding: a question-only ask (the flatmate's "₹1800 by Sat?") or a plain
+// WhatsApp line (family's "Did you eat?") has no Subject at all, and the
+// derived line used to drop the message's actual content, leaving nothing
+// but the sender's name.
+func TestAPIWhiteboardAddFromInboxItemFallsBackToAskOrText(t *testing.T) {
+	ts, g := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "board2@example.com")
+	runID := apiStartRun(t, ts.URL, c, "10000")
+
+	ctx := context.Background()
+	rec, err := g.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Run.Inbox = append(rec.Run.Inbox,
+		// t0: no subject, a question-only ask.
+		engine.Message{Channel: "whatsapp", Sender: "Your flatmate", State: engine.MsgRead, Opened: true,
+			Ask: &engine.Ask{Question: "Electricity share ₹1800 by Sat?"}},
+		// t1: no subject, no ask, just a plain message body.
+		engine.Message{Channel: "whatsapp", Sender: "Amma", Text: "Did you eat? Everything ok at work?",
+			State: engine.MsgRead, Opened: true})
+	if err := g.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+
+	status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/board", map[string]any{"op": "add", "src": "t0"})
+	if status != 200 {
+		t.Fatalf("add to whiteboard from a question-only ask: %d %v", status, state)
+	}
+	board, _ := state["board"].([]any)
+	item, _ := board[len(board)-1].(map[string]any)
+	if text, _ := item["text"].(string); text != "Your flatmate · Electricity share ₹1800 by Sat?" {
+		t.Fatalf("expected the ask's question, got %q", text)
+	}
+
+	status2, state2 := apiPost(t, c, ts.URL+"/api/run/"+runID+"/board", map[string]any{"op": "add", "src": "t1"})
+	if status2 != 200 {
+		t.Fatalf("add to whiteboard from a plain message: %d %v", status2, state2)
+	}
+	board2, _ := state2["board"].([]any)
+	item2, _ := board2[len(board2)-1].(map[string]any)
+	// FirstHeadline (the same fallback reminderText/missedLabel already use)
+	// cuts at the first sentence: "Did you eat", not the whole two-sentence body.
+	if text, _ := item2["text"].(string); text != "Amma · Did you eat" {
+		t.Fatalf("expected the message's first sentence, got %q", text)
+	}
+}
+
 func TestSanitize(t *testing.T) {
 	in := `<div class="x" onclick="evil()"><script>alert(1)</script><b>ok</b><a href="x">l</a></div>`
 	out := sanitizeHTML(in)

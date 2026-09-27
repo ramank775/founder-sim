@@ -665,6 +665,53 @@ func TestDealtSenderIsNotCreatedUntilTheMessageArrives(t *testing.T) {
 	}
 }
 
+// ---------- the opening hand: a fresh run isn't empty until dawn (§6) ----------
+
+func TestDealOpeningHandSeedsThreeOrFourArrivalsSoonAfterStart(t *testing.T) {
+	c := &Content{
+		Channels: map[string]ChannelDef{"whatsapp": {ID: "whatsapp", OpenMin: 3}, "email": {ID: "email", OpenMin: 5}},
+		Archetypes: map[string]ArchetypeDef{
+			"amma":      {ID: "amma", Relation: "parent", Name: "Amma", ActiveFrom: 0, ActiveTo: 24},
+			"manager":   {ID: "manager", Relation: "manager", Name: "Your manager", ActiveFrom: 0, ActiveTo: 24},
+			"colleague": {ID: "colleague", Relation: "colleague", Name: "Priya", ActiveFrom: 0, ActiveTo: 24},
+			"friend":    {ID: "friend", Relation: "friend", Name: "Rahul", ActiveFrom: 0, ActiveTo: 24},
+			"fifth":     {ID: "fifth", Relation: "friend", Name: "Someone else", ActiveFrom: 0, ActiveTo: 24},
+		},
+		Messages: []MessageTemplate{
+			{ID: "family.checkin", Role: "amma", Channel: "whatsapp", Weight: 1},
+			{ID: "manager.tomorrow", Role: "manager", Channel: "email", Weight: 1},
+			{ID: "colleague.checkin", Role: "colleague", Channel: "whatsapp", Weight: 1},
+			{ID: "friend.weekend", Role: "friend", Channel: "whatsapp", Weight: 1},
+			{ID: "fifth.extra", Role: "fifth", Channel: "whatsapp", Weight: 1},
+		},
+	}
+	r := inboxTestRun(c)
+	r.DealOpeningHand()
+
+	if n := len(r.Pending); n < 3 || n > 4 {
+		t.Fatalf("expected 3-4 opening arrivals, got %d: %+v", n, r.Pending)
+	}
+	for _, p := range r.Pending {
+		if p.Msg == nil {
+			t.Fatalf("expected every opening arrival to carry a message: %+v", p)
+		}
+		// "at or shortly after the start minute, so they arrive during the
+		// first few in-game hours" (docs/GAME_SCREEN.md #6): within 3 hours,
+		// never before "now".
+		if p.DueMin < r.CurrentMin || p.DueMin > r.CurrentMin+180 {
+			t.Fatalf("opening arrival due at %d, want within [%d, %d]", p.DueMin, r.CurrentMin, r.CurrentMin+180)
+		}
+	}
+
+	// A run with no content dealt (an old test, or content not wired yet)
+	// degrades to nothing, same as dealDay.
+	r2 := inboxTestRun(nil)
+	r2.DealOpeningHand()
+	if len(r2.Pending) != 0 {
+		t.Fatalf("expected no opening hand with nil content, got %+v", r2.Pending)
+	}
+}
+
 // ---------- a question-only reminder falls back to the ask itself (§4.5) ----------
 
 func TestReminderFallsBackToTheAskQuestionWhenThereIsNoSubjectOrText(t *testing.T) {
@@ -800,7 +847,7 @@ func TestThreadIDsAreOpaque(t *testing.T) {
 	// "th-<template id>-..." used to spell out the hidden template before
 	// the player had paid to open the message (finding, milestone 2 review).
 	tmpl := MessageTemplate{ID: "landlord.walkin.super_secret_template_id", Channel: "whatsapp", Weight: 1}
-	r.dealTemplate(&tmpl)
+	r.dealTemplate(&tmpl, r.dayActiveMinute(tmpl.Role))
 	if len(r.Pending) == 0 || r.Pending[len(r.Pending)-1].Msg == nil {
 		t.Fatal("expected the template to be scheduled")
 	}

@@ -957,7 +957,7 @@ func TestAPIAppsOfDedupesAChannelWhoseFirstMessageWasAlreadyRead(t *testing.T) {
 		{ID: "t3", Channel: "whatsapp", State: engine.MsgUnread},
 		{ID: "t4", Channel: "email", State: engine.MsgRead},
 	}
-	apps := apiAppsOf(inbox)
+	apps := apiAppsOf(inbox, &engine.Run{})
 	if len(apps) != 2 {
 		t.Fatalf("expected one row per channel (2), got %d: %+v", len(apps), apps)
 	}
@@ -970,5 +970,32 @@ func TestAPIAppsOfDedupesAChannelWhoseFirstMessageWasAlreadyRead(t *testing.T) {
 	}
 	if em := byChannel["email"]; em.Unread != 0 || em.Label != "Mail" {
 		t.Fatalf("email row: %+v, want unread 0", em)
+	}
+}
+
+// TestAPIAppsOfKeepsALowWeightChannelOffUntilSomethingArrives is §4.2/§7.3:
+// the drawer lists a segment's usual apps from the start, but one whose
+// weight for the segment is below 0.3 (Instagram for B2B) only once
+// something has arrived there.
+func TestAPIAppsOfKeepsALowWeightChannelOffUntilSomethingArrives(t *testing.T) {
+	run := &engine.Run{Player: engine.Player{Segment: engine.SegmentB2BSaaS}, Content: &engine.Content{Channels: map[string]engine.ChannelDef{
+		"whatsapp":  {ID: "whatsapp", Weights: map[engine.Segment]float64{engine.SegmentB2BSaaS: 1}},
+		"instagram": {ID: "instagram", Weights: map[engine.Segment]float64{engine.SegmentB2BSaaS: 0.1}},
+	}}}
+	has := func(apps []apiApp, ch string) bool {
+		for _, a := range apps {
+			if a.Channel == ch {
+				return true
+			}
+		}
+		return false
+	}
+	apps := apiAppsOf(nil, run)
+	if !has(apps, "whatsapp") || has(apps, "instagram") {
+		t.Fatalf("before any arrival: want whatsapp and not instagram, got %+v", apps)
+	}
+	apps = apiAppsOf([]engine.MessageView{{ID: "t1", Channel: "instagram", State: engine.MsgUnread}}, run)
+	if !has(apps, "instagram") {
+		t.Fatalf("after an instagram arrival: want instagram, got %+v", apps)
 	}
 }

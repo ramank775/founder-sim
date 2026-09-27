@@ -206,6 +206,23 @@ type apiBoardItem struct {
 	Src  string `json:"src,omitempty"`
 }
 
+// apiPhase mirrors engine.Phase: a thin passthrough, since a Phase carries
+// nothing hidden yet (see engine.Phase's own ponytail note). The Phases
+// widget's own fallback note already reads a phase with no est_h/done_h/
+// owner/claim_pct as not started, so there's nothing more to send.
+type apiPhase struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func apiPhasesOf(phases []engine.Phase) []apiPhase {
+	out := make([]apiPhase, 0, len(phases))
+	for _, p := range phases {
+		out = append(out, apiPhase{ID: p.ID, Name: p.Name})
+	}
+	return out
+}
+
 // channelLabels names the apps the classic and new screens both show
 // (§7.3's table). A channel missing here (a plugin's own, say) falls back to
 // its id.
@@ -222,8 +239,10 @@ func channelLabel(ch string) string {
 }
 
 // apiAppsOf is the apps drawer's badges (§7.3): one row per channel that has
-// ever had something arrive, with its unread count.
-func apiAppsOf(inbox []engine.MessageView) []apiApp {
+// ever had something arrive, with its unread count, plus every channel whose
+// weight for the founder's segment is at least 0.3 even before anything
+// arrives there (§4.2: a lower one stays off the phone until something does).
+func apiAppsOf(inbox []engine.MessageView, run *engine.Run) []apiApp {
 	order := []string{}
 	seen := map[string]bool{}
 	unread := map[string]int{}
@@ -235,6 +254,16 @@ func apiAppsOf(inbox []engine.MessageView) []apiApp {
 		if m.State == engine.MsgUnread {
 			unread[m.Channel]++
 		}
+	}
+	if run.Content != nil {
+		var idle []string
+		for id, ch := range run.Content.Channels {
+			if !seen[id] && (len(ch.Weights) == 0 || ch.Weights[run.Player.Segment] >= 0.3) {
+				idle = append(idle, id)
+			}
+		}
+		sort.Strings(idle)
+		order = append(order, idle...)
 	}
 	out := make([]apiApp, 0, len(order))
 	for _, ch := range order {
@@ -323,6 +352,7 @@ type apiState struct {
 	Apps     []apiApp             `json:"apps"`
 	Inbox    []engine.MessageView `json:"inbox"`
 	Ahead    []apiAhead           `json:"ahead"`
+	Phases   []apiPhase           `json:"phases"`
 	Board    []apiBoardItem       `json:"board"`
 	Home     []string             `json:"home"`
 	Chapters []engine.ChapterMark `json:"chapters"`
@@ -543,7 +573,7 @@ func (s *Server) apiStateBody(rec *store.RunRecord, now int64, acting *game.Acti
 			Minute: run.CurrentMin, Date: run.CurrentDate()},
 		Body: apiBodyOf(run), Job: apiJobOf(run), Money: view.Money, Pinned: pinned, Metrics: view.PinnedMetrics,
 		Users: view.Users, Entity: view.Entity, People: people,
-		Apps: apiAppsOf(inbox), Inbox: inbox, Ahead: apiAheadOf(inbox), Board: apiBoardOf(rec.Board),
+		Apps: apiAppsOf(inbox, run), Inbox: inbox, Ahead: apiAheadOf(inbox), Phases: apiPhasesOf(run.Phases), Board: apiBoardOf(rec.Board),
 		Home: game.HomeOf(rec), Chapters: chapters,
 		Beats: beats, Next: len(view.Log),
 		Busy: apiBusyOf(run, acting), Tools: s.apiToolSpecs(run), Exit: view.Exit, KnownRisks: knownRisks, Dev: devOut,
@@ -813,17 +843,31 @@ func defaultBoardLine(run *engine.Run, src string) string {
 		}
 	}
 	line := who
-	if m.Opened && m.Subject != "" {
-		if line != "" {
-			line += " · "
+	if m.Opened {
+		// Same fallback order as a thread row's own preview (apps.js
+		// ThreadList: "m.subject || m.ask?.question || truncate(m.text)"):
+		// a question-only ask (the flatmate's "₹1800 by Sat?") or a plain
+		// WhatsApp line (family's "Did you eat?") has no subject at all, and
+		// this used to leave nothing here but the sender's name (finding).
+		what := m.Subject
+		if what == "" && m.Ask != nil {
+			what = m.Ask.Question
 		}
-		line += m.Subject
+		if what == "" && m.Text != "" {
+			what = engine.FirstHeadline(m.Text)
+		}
+		if what != "" {
+			if line != "" {
+				line += " · "
+			}
+			line += what
+		}
 	}
 	// No "Follow up" fallback (§7.4: "no placeholder text and no example
 	// line" — this is the founder's board, not the game's copy): a message
-	// with no sender and no subject yet just has nothing to suggest, and
-	// applyBoardOp's own empty-text rejection is the right outcome, not a
-	// canned line (finding, milestone 2 review).
+	// with no sender and nothing else to name it just has nothing to
+	// suggest, and applyBoardOp's own empty-text rejection is the right
+	// outcome, not a canned line (finding, milestone 2 review).
 	if line != "" && m.Opened && m.DueAt > 0 {
 		// The weekday too, not just the time: "by 6:00 pm" alone doesn't say
 		// whether that's today, tomorrow or days out (finding, same review).

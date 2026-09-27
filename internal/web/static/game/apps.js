@@ -12,6 +12,15 @@ const THREAD_CHANNELS = new Set(["whatsapp", "email", "linkedin", "instagram", "
 
 // ---------- the drawer ----------
 
+// Phone, Bank, Calendar and Documents (the Papers tray) are always in the
+// drawer; a messenger is there once state.apps lists it, which the server
+// does from the start unless its segment weight is below 0.3 (§4.2) — an
+// empty one opens to its own "Nothing here yet." (§7.3). Search waits for
+// milestone 5 (no /search route yet) instead of showing an app that would
+// fail; flip SHOW_SEARCH once it lands.
+const CORE_APP_IDS = new Set(["phone", "bank", "calendar", "docs"]);
+const SHOW_SEARCH = false;
+
 export function Drawer({ ctx }) {
   const st = ctx.state.value;
   const badge = (id) => {
@@ -22,7 +31,10 @@ export function Drawer({ ctx }) {
     return unreadOf(st, id);
   };
   const known = new Set((st.apps || []).map((a) => a.channel));
-  const tiles = APP_DEFS.filter((a) => a.id === "bank" || a.id === "search" || a.id === "phone" || a.id === "docs" || a.id === "calendar" || known.has(a.id));
+  const tiles = APP_DEFS.filter((a) => {
+    if (a.id === "search") return SHOW_SEARCH;
+    return CORE_APP_IDS.has(a.id) || known.has(a.id);
+  });
   // A plugin's tool is an app too (§7.3 "plugin apps"), the mockup's own
   // "Runway" tile: no badge (plugins carry no unread channel, §10) and a
   // two-letter mono tile in the same style as LinkedIn/Instagram/X/Runway.

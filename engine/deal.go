@@ -173,7 +173,7 @@ func (r *Run) dealDay() {
 		idxs[safeSlot()] = poolWalkin
 	}
 	for _, i := range idxs {
-		r.dealTemplate(&pool[i])
+		r.dealTemplate(&pool[i], r.dayActiveMinute(pool[i].Role))
 	}
 }
 
@@ -191,8 +191,50 @@ func (r *Run) dayActiveMinute(role string) int64 {
 	return dayStart + (int64(clockMin)-360+1440)%1440
 }
 
-// dealTemplate schedules one dealt template to arrive later today.
-func (r *Run) dealTemplate(tmpl *MessageTemplate) {
+// DealOpeningHand seeds a fresh run with 3-4 arrivals due at or shortly
+// after the start minute, so the first screen isn't empty until the next
+// dawn (finding: Start never dealt anything, since dealDay only runs at
+// dawn). Same template pool, eligibility and weighting as dealDay's own
+// daily deal; only the timing differs, since there's no whole day ahead to
+// spread them across the way an ordinary dawn does. Exported: the game
+// layer calls it once, right after NewRun, before Content is even wired up
+// for ordinary ticking.
+func (r *Run) DealOpeningHand() {
+	if r.Content == nil {
+		return
+	}
+	var pool []MessageTemplate
+	var weights []float64
+	for _, m := range r.Content.Messages {
+		if !r.templateEligible(&m) {
+			continue
+		}
+		w := r.segmentWeight(&m)
+		if w <= 0 {
+			continue
+		}
+		pool = append(pool, m)
+		weights = append(weights, w)
+	}
+	if len(pool) == 0 {
+		return
+	}
+	n := r.Between(3, 4)
+	if n > len(pool) {
+		n = len(pool)
+	}
+	for _, i := range r.weightedSampleNoReplace(weights, n) {
+		// Within the first few in-game hours of the start minute, not
+		// spread across the whole day the way dayActiveMinute would.
+		r.dealTemplate(&pool[i], r.CurrentMin+int64(r.Between(5, 180)))
+	}
+}
+
+// dealTemplate schedules one dealt template to arrive at atMin, nudged
+// forward if that falls outside the sender's active hours (§4.5's "a rung
+// that would fall outside them moves to the next start" applies just the
+// same to a freshly dealt arrival).
+func (r *Run) dealTemplate(tmpl *MessageTemplate, atMin int64) {
 	msg := Message{Channel: tmpl.Channel, Subject: tmpl.Subject, Text: tmpl.Text, Grind: tmpl.Grind,
 		Blocking: tmpl.Blocking, Stress: tmpl.Stress, Template: tmpl.ID, Ladder: tmpl.Ladder, Rung: -1,
 		OnExpireBranch: tmpl.OnExpire}
@@ -220,7 +262,7 @@ func (r *Run) dealTemplate(tmpl *MessageTemplate) {
 	if msg.IgnoreAfterMin == 0 {
 		msg.IgnoreAfterMin = DefaultTuning.DefaultIgnoreAfterMin
 	}
-	r.schedulePendingMessage(r.dayActiveMinute(tmpl.Role), msg)
+	r.schedulePendingMessage(r.activeMinuteOnOrAfter(atMin, &msg), msg)
 }
 
 // arriveMessage lands a scheduled message at t (§4.3). A call is missed at

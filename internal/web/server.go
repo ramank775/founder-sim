@@ -286,6 +286,7 @@ func (s *Server) newRunSubmit(w http.ResponseWriter, r *http.Request) {
 		JobDescription: r.FormValue("job"), Idea: r.FormValue("idea"), Age: age,
 		MaritalStatus: r.FormValue("marital"), Kids: r.FormValue("kids"), Savings: savings, Obligations: obs,
 		Technical: r.FormValue("technical") == "yes", TimeScaleMs: scale, Plugins: r.Form["plugins"],
+		Outline: strings.Split(r.FormValue("outline"), "\n"),
 	}
 	rec, err := s.Game.Start(r.Context(), p, cfg, in)
 	if err != nil {

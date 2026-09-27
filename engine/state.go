@@ -74,6 +74,19 @@ type Build struct {
 	Agency       string   `json:"agency,omitempty"`
 }
 
+// Phase is one line of the player's own product outline (docs/GAME_SCREEN.md
+// §5.1, new-run form). Milestone 4 is what turns an outline into real
+// phases: sized estimates, a true hidden size, owner, claim/done hours,
+// status. Until then a Phase is just its name, shown as not started (the
+// Phases widget's own fallback note for a phase with no numbers and no
+// owner already reads that way).
+// ponytail: milestone 4 chunks the outline with the model and adds effort;
+// this keeps the widget honest until then.
+type Phase struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // RiskItem is one entry on the hidden compliance / risk checklist.
 type RiskItem struct {
 	ID                 string  `json:"id"`
@@ -193,8 +206,11 @@ type Run struct {
 	Busy *Busy `json:"busy,omitempty"`
 	Job  Job   `json:"job"`
 
-	Player  Player         `json:"player"`
-	World   World          `json:"world"`
+	Player Player `json:"player"`
+	World  World  `json:"world"`
+	// Phases is the player's product outline, one line per phase, from the
+	// new-run form (§5.1). No effort numbers yet: see Phase.
+	Phases  []Phase        `json:"phases,omitempty"`
 	Risks   []RiskItem     `json:"risks"`
 	NPCs    []NPC          `json:"npcs"`
 	Pending []PendingEvent `json:"pending"`

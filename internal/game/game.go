@@ -170,6 +170,9 @@ type StartInput struct {
 	Technical      bool
 	TimeScaleMs    int64    // 0 = default (1 day = 1 hour)
 	Plugins        []string // enabled plugin names, opt-in
+	// Outline is the player's product, one phase per line (§5.1's new-run
+	// form); see engine.Phase for why there's no effort yet.
+	Outline []string
 }
 
 // Start creates a run: classify the idea, generate the hidden checklist,
@@ -206,8 +209,22 @@ func (s *Service) Start(ctx context.Context, p *store.Player, cfg llm.Config, in
 			run.Plugins = append(run.Plugins, name)
 		}
 	}
+	for _, line := range in.Outline {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		run.Phases = append(run.Phases, engine.Phase{ID: fmt.Sprintf("p%d", len(run.Phases)+1), Name: line})
+	}
 	run.Log = append(run.Log, engine.LogEntry{Day: 0, Kind: "system",
 		Text: "Day 0. You still have a job. Nobody knows about the idea yet except you."})
+
+	// The first screen would otherwise sit empty until the next dawn deals
+	// anything (finding, docs/GAME_SCREEN.md §6): seed a small opening hand
+	// of arrivals due within the first few in-game hours, the same template
+	// pool and weighting dealDay uses at every dawn after this one.
+	run.Content = s.inboxContent()
+	run.DealOpeningHand()
 
 	rec := &store.RunRecord{PlayerID: p.ID, Run: run, PluginState: map[string]map[string][]byte{}}
 	s.fanOutHook(ctx, rec, plugin.HookRunStarted, nil)

@@ -22,6 +22,9 @@ export function TopBar({ ctx }) {
         <${paused ? IconPlay : IconPause} />
         ${paused ? "Resume" : "Pause"}
       </button>
+      ${ctx.dev
+        ? html`<button type="button" class="dev-btn" onClick=${() => (ctx.dialog.value = ctx.dialog.value === "dev" ? null : "dev")}>dev</button>`
+        : null}
     </div>
     <div class="tb-row2">
       <div class="tb-bar-wrap">
@@ -144,13 +147,15 @@ export function ErrorLine({ ctx }) {
   return html`<p class="error-line">${ctx.errorText.value}</p>`;
 }
 
+// DevPanel is just the raw-output overlay now; the toggle button that opens
+// it lives in TopBar's own row (a flex child of tb-row1, next to Pause),
+// not floated on top of it (finding: an absolutely-positioned "dev" badge
+// pinned to the phone's own top-right corner landed exactly on the Pause
+// button it shared that corner with).
 export function DevPanel({ ctx }) {
   const st = ctx.state.value;
-  if (!ctx.dev || !st.dev) return null;
-  return html`<button type="button" class="dev-btn" onClick=${() => (ctx.dialog.value = ctx.dialog.value === "dev" ? null : "dev")}>dev</button>
-    ${ctx.dialog.value === "dev"
-      ? html`<pre class="dev-pre" style=${{ position: "absolute", top: 30, right: 6, left: 6, zIndex: 46, maxHeight: "60vh", overflow: "auto" }}>${st.dev.raw}${st.dev.rejected.length
-          ? "\n\nRejected:\n" + st.dev.rejected.map((r) => `${r.what}: ${r.reason}`).join("\n")
-          : ""}</pre>`
-      : null}`;
+  if (!ctx.dev || !st.dev || ctx.dialog.value !== "dev") return null;
+  return html`<pre class="dev-pre" style=${{ position: "absolute", top: 66, right: 6, left: 6, zIndex: 46, maxHeight: "60vh", overflow: "auto" }}>${st.dev.raw}${st.dev.rejected.length
+    ? "\n\nRejected:\n" + st.dev.rejected.map((r) => `${r.what}: ${r.reason}`).join("\n")
+    : ""}</pre>`;
 }

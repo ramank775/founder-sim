@@ -10,6 +10,7 @@ import {
   prefersReducedMotion,
   sentences,
   sentenceDelayMs,
+  truncate,
   DEFAULT_HOME,
 } from "./util.js";
 import { TopBar, Banners, StampCard, Live, ErrorLine, DevPanel } from "./topbar.js";
@@ -426,14 +427,20 @@ function openApp(appId) {
   go("app:" + appId);
 }
 
-// addToBoard puts a suggested line — {sender} · {subject} — into the
+// addToBoard puts a suggested line — {sender} · {what} — into the
 // whiteboard's own add box rather than saving it at once (§7.4): the
 // founder keeps or changes it, and it's their tap on Add that writes it,
-// carrying the message's id along as `src`.
+// carrying the message's id along as `src`. `what` uses the same
+// subject-else-ask-else-text fallback a thread row's own preview does
+// (apps.js's ThreadList): a question-only ask (the flatmate's "₹1800 by
+// Sat?") or a plain WhatsApp line (family's "Did you eat?") has no subject
+// at all, and this used to leave nothing here but the sender's name
+// (finding).
 function addToBoard(msg) {
   const who = msg.from || msg.sender || "";
+  const what = msg.subject || msg.ask?.question || (msg.text ? truncate(msg.text, 60) : "");
   let line = who;
-  if (msg.subject) line += (line ? " · " : "") + msg.subject;
+  if (what) line += (line ? " · " : "") + what;
   boardDraft.value = { text: line, src: msg.id };
   nav.value = ["home"];
 }

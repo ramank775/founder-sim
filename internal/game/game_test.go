@@ -131,6 +131,61 @@ func newTestService(t *testing.T) (*Service, *store.RunRecord, *countingHookPlug
 	return s, rec, counter
 }
 
+// ---------- Start seeds an opening hand and the product outline (docs/GAME_SCREEN.md §6, §5.1) ----------
+
+func TestStartSeedsAnOpeningHandAndTheProductOutline(t *testing.T) {
+	st, err := store.OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := kb.Load("../../content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{Store: st, KB: base, Plugins: plugin.NewRegistry(),
+		NewClient: func(llm.Config) llm.Client { return &llm.Fake{} },
+		Now:       func() int64 { return 1_000_000 },
+	}
+	p := &store.Player{ID: "p1", Email: "p1@example.com"}
+	if err := st.PutPlayer(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.Start(context.Background(), p, llm.Config{}, StartInput{
+		Idea: "GST invoices over WhatsApp", TimeScaleMs: 1000,
+		Outline: []string{"Sign-in", "", "  Checkout  ", "Dashboard"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The first screen would otherwise sit empty until the next dawn
+	// (finding): a fresh run gets 3-4 arrivals due within the first few
+	// in-game hours, scheduled but not yet arrived.
+	if n := len(rec.Run.Pending); n < 3 || n > 4 {
+		t.Fatalf("expected an opening hand of 3-4 arrivals, got %d: %+v", n, rec.Run.Pending)
+	}
+	for _, ev := range rec.Run.Pending {
+		if ev.DueMin < rec.Run.CurrentMin || ev.DueMin > rec.Run.CurrentMin+180 {
+			t.Fatalf("opening arrival due at %d, want within [%d, %d]", ev.DueMin, rec.Run.CurrentMin, rec.Run.CurrentMin+180)
+		}
+	}
+	if len(rec.Run.Inbox) != 0 {
+		t.Fatalf("nothing should have arrived yet, only be scheduled: %+v", rec.Run.Inbox)
+	}
+
+	// The outline becomes plain phases, blank lines dropped, no effort yet.
+	wantNames := []string{"Sign-in", "Checkout", "Dashboard"}
+	wantIDs := []string{"p1", "p2", "p3"}
+	if len(rec.Run.Phases) != len(wantNames) {
+		t.Fatalf("expected %d phases from the outline, got %+v", len(wantNames), rec.Run.Phases)
+	}
+	for i, name := range wantNames {
+		if rec.Run.Phases[i].Name != name || rec.Run.Phases[i].ID != wantIDs[i] {
+			t.Fatalf("phase %d = %+v, want {%s %s}", i, rec.Run.Phases[i], wantIDs[i], name)
+		}
+	}
+}
+
 // ---------- busy/asleep gate Act, Work, Coffee and Sleep (docs/GAME_SCREEN.md §14) ----------
 
 // TestActRefusedWhileBusy is the milestone-1 rule behind §14's "act inside
