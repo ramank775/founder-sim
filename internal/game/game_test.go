@@ -550,6 +550,62 @@ func TestReplyAboutAQuestionOnlyAskFallsBackToItsQuestion(t *testing.T) {
 	}
 }
 
+// TestReplyOnARingingCallOrWalkinClosesInsteadOfMissing is the fix for a
+// finding: Reply… on a live call or visitor used TouchMessage, which only
+// extends the ignore clock — but expireAt() for a call/walk-in ignores that
+// and always closes on UntilMin regardless of state, so a live conversation
+// still ended up missed and advanced the family ladder. Act must also
+// extend the ring window itself, or the world ticking on (or a slow model)
+// while the reply is in flight can miss it before resolveAct ever lands.
+func TestReplyOnARingingCallOrWalkinClosesInsteadOfMissing(t *testing.T) {
+	s, rec, _ := newTestService(t)
+	ctx := context.Background()
+	p := &store.Player{ID: "p1"}
+	runID := rec.Run.ID
+	now := rec.Run.CurrentMin
+	rec.Run.Inbox = append(rec.Run.Inbox, engine.Message{Channel: "walkin", Sender: "Amma", State: engine.MsgUnread,
+		At: now, UntilMin: now + 10,
+		Ask: &engine.Ask{Question: "Coming for dinner?", Accept: []engine.Outcome{{Weight: 1}}, Decline: []engine.Outcome{{Weight: 1}}}})
+	if err := s.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := &gatedClient{release: make(chan struct{})}
+	s.NewClient = func(llm.Config) llm.Client { return gate }
+
+	if _, err := s.Act(ctx, p, llm.Config{}, runID, "Sure, be there by 8", "t0", 15); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+
+	// Act should have pushed the ring window out past its original 10
+	// minutes, covering the move's own promised (Give it) budget, so
+	// expireDue cannot close it out while the model still thinks.
+	mid, err := s.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := mid.Run.Inbox[0].UntilMin, now+15; got < want {
+		t.Fatalf("Act did not extend the ring window: until_min = %d, want at least %d", got, want)
+	}
+	if mid.Run.Inbox[0].State == engine.MsgMissed {
+		t.Fatal("the walk-in should not be missed while the reply is still in flight")
+	}
+
+	close(gate.release)
+	waitIdle(t, s, runID)
+
+	landed, err := s.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if landed.Run.Inbox[0].State != engine.MsgAnswered {
+		t.Fatalf("a reply to a live walk-in should close it, not miss it: %+v", landed.Run.Inbox[0])
+	}
+	if len(landed.Run.Missed) != 0 {
+		t.Fatalf("expected no MissedThing recorded for a walk-in the founder just replied to, got %+v", landed.Run.Missed)
+	}
+}
+
 // ---------- the whiteboard (docs/GAME_SCREEN.md §14 milestone 2, §7.4) ----------
 
 // TestBoardOpsWriteOnlyRunRecordBoardAndMakeNoModelCall: add/tick/wipe never

@@ -39,6 +39,7 @@ func (s *Server) apiRoutes() {
 	m.HandleFunc("POST /api/run/{id}/open", s.withRunAPI(s.apiOpen))
 	m.HandleFunc("POST /api/run/{id}/answer", s.withRunAPI(s.apiAnswer))
 	m.HandleFunc("POST /api/run/{id}/board", s.withRunAPI(s.apiBoard))
+	m.HandleFunc("POST /api/run/{id}/home", s.withRunAPI(s.apiHome))
 	m.HandleFunc("POST /api/run/{id}/pin", s.withRunAPI(s.apiPin))
 	m.HandleFunc("POST /api/run/{id}/todo", s.withRunAPI(s.apiTodo))
 	m.HandleFunc("POST /api/run/{id}/tool", s.withRunAPI(s.apiTool))
@@ -116,7 +117,8 @@ func (s *Server) writeAPIError(w http.ResponseWriter, err error) {
 		errors.Is(err, game.ErrInFlight),
 		errors.Is(err, game.ErrBusy),
 		errors.Is(err, game.ErrAsleep),
-		errors.Is(err, game.ErrPaperAttached):
+		errors.Is(err, game.ErrPaperAttached),
+		errors.Is(err, game.ErrAlreadyClosed):
 		status = http.StatusConflict
 	case errors.Is(err, game.ErrNoSuchPaper), errors.Is(err, store.ErrNotFound), errors.Is(err, game.ErrNoSuchBoardItem):
 		status = http.StatusNotFound
@@ -223,9 +225,11 @@ func channelLabel(ch string) string {
 // ever had something arrive, with its unread count.
 func apiAppsOf(inbox []engine.MessageView) []apiApp {
 	order := []string{}
+	seen := map[string]bool{}
 	unread := map[string]int{}
 	for _, m := range inbox {
-		if _, ok := unread[m.Channel]; !ok {
+		if !seen[m.Channel] {
+			seen[m.Channel] = true
 			order = append(order, m.Channel)
 		}
 		if m.State == engine.MsgUnread {
@@ -303,28 +307,30 @@ type apiDev struct {
 }
 
 type apiState struct {
-	RunID   string               `json:"run_id"`
-	Status  string               `json:"status"`
-	Idea    string               `json:"idea"`
-	Day     int                  `json:"day"`
-	Clock   apiClock             `json:"clock"`
-	Body    apiBody              `json:"body"`
-	Job     apiJob               `json:"job"`
-	Money   *int64               `json:"money,omitempty"`
-	Pinned  []string             `json:"pinned"`
-	Metrics map[string]int       `json:"metrics"`
-	Users   int                  `json:"users"`
-	Entity  engine.Entity        `json:"entity"`
-	People  []apiPerson          `json:"people"`
-	Apps    []apiApp             `json:"apps"`
-	Inbox   []engine.MessageView `json:"inbox"`
-	Ahead   []apiAhead           `json:"ahead"`
-	Board   []apiBoardItem       `json:"board"`
-	Beats   []apiBeat            `json:"beats"`
-	Next    int                  `json:"next"`
-	Busy    *apiBusy             `json:"busy"`
-	Tools   []apiTool            `json:"tools"`
-	Exit    *engine.Exit         `json:"exit"`
+	RunID    string               `json:"run_id"`
+	Status   string               `json:"status"`
+	Idea     string               `json:"idea"`
+	Day      int                  `json:"day"`
+	Clock    apiClock             `json:"clock"`
+	Body     apiBody              `json:"body"`
+	Job      apiJob               `json:"job"`
+	Money    *int64               `json:"money,omitempty"`
+	Pinned   []string             `json:"pinned"`
+	Metrics  map[string]int       `json:"metrics"`
+	Users    int                  `json:"users"`
+	Entity   engine.Entity        `json:"entity"`
+	People   []apiPerson          `json:"people"`
+	Apps     []apiApp             `json:"apps"`
+	Inbox    []engine.MessageView `json:"inbox"`
+	Ahead    []apiAhead           `json:"ahead"`
+	Board    []apiBoardItem       `json:"board"`
+	Home     []string             `json:"home"`
+	Chapters []engine.ChapterMark `json:"chapters"`
+	Beats    []apiBeat            `json:"beats"`
+	Next     int                  `json:"next"`
+	Busy     *apiBusy             `json:"busy"`
+	Tools    []apiTool            `json:"tools"`
+	Exit     *engine.Exit         `json:"exit"`
 	// A pointer, not a plain slice: encoding/json's omitempty drops a
 	// zero-length slice whether or not it is nil, which would make an exited
 	// run with no discovered risks look pre-exit again (the key must be
@@ -333,7 +339,15 @@ type apiState struct {
 	Dev        *apiDev   `json:"dev,omitempty"`
 }
 
-var beatKind = map[string]string{"narration": "move", "look": "look", "event": "arrival", "system": "system", "work": "work"}
+// beatKind translates the engine's own (older) LogEntry.Kind values to the
+// client vocabulary docs/GAME_SCREEN.md §10 settled on
+// (move|work|reply|answer|look|arrival|ledger|chapter|system): the engine
+// kept its existing internal names rather than a rename across every call
+// site, so this is the one place that bridges them.
+var beatKind = map[string]string{
+	"narration": "move", "look": "look", "event": "arrival", "system": "system",
+	"work": "work", "answer": "answer", "ledger": "ledger",
+}
 
 func fromPluginSource(source string) string { return strings.TrimPrefix(source, "plugin:") }
 
@@ -387,10 +401,31 @@ func apiJobOf(run *engine.Run) apiJob {
 
 // apiBusyOf is what is occupying the founder (§13): a model still thinking
 // takes priority (game.Acting) over a landed occupying action (engine.Busy),
-// though in practice at most one of the two is ever set at a time.
+// though in practice at most one of the two is ever set at a time. While the
+// model thinks, UntilMin and Late are judged against the move's own "Give
+// it" promise (§3.3: "buttons show fresh minutes… the block shows the real
+// length once it is done"; §3.4: "if the model is slower than the move, the
+// block reads 'running late' until it answers") — <= 0 means "as long as it
+// takes", which never reads late. The promise is GiveMin itself, clamped to
+// the same ceiling applyMove clamps to (engine.DefaultTuning.AsLongAsMinutes)
+// — not GiveMin scaled by the body's time-stretch S: applyMove's own clamp
+// caps the landed move at GiveMin regardless of S (S can only shrink how
+// far fresh minutes get before that ceiling bites, never raise the
+// ceiling), so multiplying by S here promised more time than the move could
+// ever actually take, reading "running late" only well after it truly was
+// (finding).
 func apiBusyOf(run *engine.Run, acting *game.Acting) *apiBusy {
 	if acting != nil {
-		return &apiBusy{Kind: "move", Text: acting.Text, Error: acting.Err}
+		b := &apiBusy{Kind: "move", Text: acting.Text, Error: acting.Err}
+		if acting.Err == "" && run.Busy != nil && acting.GiveMin > 0 {
+			give := acting.GiveMin
+			if give > engine.DefaultTuning.AsLongAsMinutes {
+				give = engine.DefaultTuning.AsLongAsMinutes
+			}
+			b.UntilMin = run.Busy.StartMin + give
+			b.Late = run.CurrentMin > b.UntilMin
+		}
+		return b
 	}
 	if run.Busy != nil {
 		return &apiBusy{Kind: run.Busy.Kind, Text: run.Busy.Text, UntilMin: run.Busy.UntilMin}
@@ -498,6 +533,10 @@ func (s *Server) apiStateBody(rec *store.RunRecord, now int64, acting *game.Acti
 	if inbox == nil {
 		inbox = []engine.MessageView{}
 	}
+	chapters := run.Chapters
+	if chapters == nil {
+		chapters = []engine.ChapterMark{}
+	}
 	return apiState{
 		RunID: view.RunID, Status: view.Status, Idea: view.Idea, Day: view.Day,
 		Clock: apiClock{NowMs: now, NextDayAtMs: run.NextDayAtMs(now), TimeScaleMs: run.TimeScaleMs, Paused: run.PausedAtMs != 0,
@@ -505,6 +544,7 @@ func (s *Server) apiStateBody(rec *store.RunRecord, now int64, acting *game.Acti
 		Body: apiBodyOf(run), Job: apiJobOf(run), Money: view.Money, Pinned: pinned, Metrics: view.PinnedMetrics,
 		Users: view.Users, Entity: view.Entity, People: people,
 		Apps: apiAppsOf(inbox), Inbox: inbox, Ahead: apiAheadOf(inbox), Board: apiBoardOf(rec.Board),
+		Home: game.HomeOf(rec), Chapters: chapters,
 		Beats: beats, Next: len(view.Log),
 		Busy: apiBusyOf(run, acting), Tools: s.apiToolSpecs(run), Exit: view.Exit, KnownRisks: knownRisks, Dev: devOut,
 	}
@@ -594,8 +634,17 @@ func (s *Server) apiCoffee(w http.ResponseWriter, r *http.Request, p *store.Play
 	s.writeState(w, http.StatusOK, rec, 0)
 }
 
+// sleepBody's UntilMin is an absolute in-game minute (§13). WakeAt is a
+// native <input type="time"> value ("HH:MM"), which is all a wall-clock
+// picker can ever give — the client can't turn that into an absolute T
+// itself without risking a stale one (the run's minute keeps moving while
+// the sheet is open), so when it's set this resolves against the run's own
+// minute after catch-up, the same way the classic view's sleep form always
+// has (finding: the new screen's client sent WakeAt's own minutes as
+// UntilMin directly, which is only ever right at T<1440 on day 0).
 type sleepBody struct {
-	UntilMin int64 `json:"until_min"`
+	UntilMin int64  `json:"until_min"`
+	WakeAt   string `json:"wake_at,omitempty"`
 }
 
 func (s *Server) apiSleep(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
@@ -603,7 +652,18 @@ func (s *Server) apiSleep(w http.ResponseWriter, r *http.Request, p *store.Playe
 	if !decodeBody(w, r, &in) {
 		return
 	}
-	rec, err := s.Game.Sleep(r.Context(), runID, in.UntilMin)
+	var rec *store.RunRecord
+	var err error
+	if in.WakeAt != "" {
+		hh, mm, ok := parseClockTime(in.WakeAt)
+		if !ok {
+			writeJSONErr(w, http.StatusBadRequest, "bad wake_at")
+			return
+		}
+		rec, err = s.Game.SleepUntilClock(r.Context(), runID, hh*60+mm)
+	} else {
+		rec, err = s.Game.Sleep(r.Context(), runID, in.UntilMin)
+	}
 	if err != nil {
 		s.writeAPIError(w, err)
 		return
@@ -671,17 +731,31 @@ type answerBody struct {
 	Choice string `json:"choice"`
 }
 
-// apiAnswer is Accept or Decline on a message (§4.4, §13): no model call.
+// apiAnswer is Accept, Decline, "Pick up" or "Let it go" on a message (§4.4,
+// §13): no model call. "pickup" (a ringing call's own Accept label) is the
+// same engine choice as "accept"; "let_go" is §13's replacement for the
+// separate `todo` route, folded in here rather than removed, since nothing
+// stops calling either. "go" (heading to a meeting away from home) has no
+// engine counterpart yet — Meet isn't modelled (milestone 4) — and is
+// rejected the same as any unknown choice.
 func (s *Server) apiAnswer(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
 	var in answerBody
 	if !decodeBody(w, r, &in) {
 		return
 	}
-	if in.Choice != "accept" && in.Choice != "decline" {
-		writeJSONErr(w, http.StatusBadRequest, "choice must be accept or decline")
+	var rec *store.RunRecord
+	var err error
+	switch in.Choice {
+	case "accept", "pickup":
+		rec, err = s.Game.Answer(r.Context(), runID, in.ID, "accept")
+	case "decline":
+		rec, err = s.Game.Answer(r.Context(), runID, in.ID, "decline")
+	case "let_go":
+		rec, err = s.Game.LetGo(r.Context(), runID, in.ID)
+	default:
+		writeJSONErr(w, http.StatusBadRequest, "choice must be accept, decline, pickup or let_go")
 		return
 	}
-	rec, err := s.Game.Answer(r.Context(), runID, in.ID, in.Choice)
 	if err != nil {
 		s.writeAPIError(w, err)
 		return
@@ -756,6 +830,27 @@ func defaultBoardLine(run *engine.Run, src string) string {
 		line += " · by " + run.Weekday(m.DueAt).String()[:3] + " " + engine.ClockString(m.DueAt)
 	}
 	return line
+}
+
+type homeBody struct {
+	Widgets []string `json:"widgets"`
+}
+
+// apiHome is the widget picker's own route (§7.2, §13's `home` route):
+// writes RunRecord.Home only, no in-game time, no model call. Adding or
+// removing "money" from the list pins or unpins money in the same call
+// (game.Home does the syncing).
+func (s *Server) apiHome(w http.ResponseWriter, r *http.Request, p *store.Player, runID string) {
+	var in homeBody
+	if !decodeBody(w, r, &in) {
+		return
+	}
+	rec, err := s.Game.Home(r.Context(), runID, in.Widgets)
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	s.writeState(w, http.StatusOK, rec, 0)
 }
 
 type pinBody struct {

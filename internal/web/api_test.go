@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ramank775/founder-sim/engine"
+	"github.com/ramank775/founder-sim/internal/game"
 	"github.com/ramank775/founder-sim/internal/llm"
 )
 
@@ -93,26 +94,38 @@ func apiPost(t *testing.T, c *http.Client, u string, body any) (int, map[string]
 
 // ---------- the classic view and static assets ----------
 
-// TestClassicRunPageServed: on this branch GET /run/{id} serves the classic,
-// server-rendered view (docs/GAME_SCREEN.md §14 milestone 1's UI note) — the
-// new screen (the old Preact board included) is milestone 3's job and stays
-// unrouted until then.
-func TestClassicRunPageServed(t *testing.T) {
+// TestNewScreenAndClassicRoutesServed: on this branch (milestone 3) GET
+// /run/{id} serves the new screen again (docs/GAME_SCREEN.md §14 milestone
+// 3's build order: "GET /run/{id} renders templates/game.html again"), and
+// the classic, server-rendered view moves to its own /classic path, kept at
+// parity until the new screen catches up and this whole view is deleted.
+func TestNewScreenAndClassicRoutesServed(t *testing.T) {
 	ts, _ := newTestServer(t)
 	defer ts.Close()
 	c := client(t)
-	apiLogin(t, ts.URL, c, "classicpage@example.com")
+	apiLogin(t, ts.URL, c, "screenroutes@example.com")
 	runID := apiStartRun(t, ts.URL, c, "3600000")
 
 	status, body := apiGetRaw(t, c, ts.URL+"/run/"+runID)
 	if status != 200 {
 		t.Fatalf("GET /run/{id}: %d", status)
 	}
-	if strings.Contains(body, "importmap") || strings.Contains(body, `data-run="`+runID+`"`) {
-		t.Fatalf("GET /run/{id} served the new (Preact) shell, not the classic view:\n%s", body)
+	if !strings.Contains(body, `data-run="`+runID+`"`) {
+		t.Fatalf("GET /run/{id} did not serve the new screen:\n%s", body)
 	}
-	if !strings.Contains(body, `hx-post="/run/`+runID+`/act"`) {
-		t.Fatalf("classic view missing the move form:\n%s", body)
+	if strings.Contains(body, `hx-post="/run/`+runID+`/act"`) {
+		t.Fatalf("GET /run/{id} served the classic view's form, not the new screen:\n%s", body)
+	}
+
+	status, classicBody := apiGetRaw(t, c, ts.URL+"/run/"+runID+"/classic")
+	if status != 200 {
+		t.Fatalf("GET /run/{id}/classic: %d", status)
+	}
+	if strings.Contains(classicBody, `data-run="`+runID+`"`) {
+		t.Fatalf("GET /run/{id}/classic served the new screen, not the classic view:\n%s", classicBody)
+	}
+	if !strings.Contains(classicBody, `hx-post="/run/`+runID+`/act"`) {
+		t.Fatalf("classic view missing the move form:\n%s", classicBody)
 	}
 
 	resp, err := c.Get(ts.URL + "/static/vendor/preact.module.js")
@@ -163,6 +176,15 @@ func TestAPILeaksNothingHidden(t *testing.T) {
 		Source: "engine", Template: "hidden.template.id", Ladder: "hidden_ladder", Rung: 1,
 		Blocking: true, Stress: 7, IgnoreAfterMin: 1440,
 	})
+	// A ringing walk-in: its Question and WorkMin are the one live-ask
+	// exception View() exposes before pickup (§7.5's banner needs the
+	// Accept button's minutes), but its DueAt must not leak alongside it
+	// (finding, milestone 3 review — the same live-ask branch used to send
+	// the whole Ask, DueAt included).
+	run.Inbox = append(run.Inbox, engine.Message{Channel: "walkin", From: "npc-1",
+		At: run.CurrentMin, UntilMin: run.CurrentMin + 20, State: engine.MsgUnread,
+		Ask: &engine.Ask{Question: "hidden ringing question nobody has read?", WorkMin: 45}, DueAt: 5 * 1440,
+	})
 	run.Apply(engine.Proposal{
 		Narration: "You take a quiet action.",
 		Deltas: []engine.Delta{
@@ -206,6 +228,8 @@ func TestAPILeaksNothingHidden(t *testing.T) {
 		"heat", "storm", "hidden subject nobody has read", "hidden text nobody has read",
 		"hidden question nobody has read", "hidden_ladder", "hidden.template.id",
 		"\"rung\"", "\"blocking\"", "\"stress\"", "ignore_after",
+		// A ringing walk-in's question and due date, before pickup.
+		"hidden ringing question nobody has read", "due_at",
 	} {
 		if strings.Contains(raw, needle) {
 			t.Fatalf("leak: response contains %q\n%s", needle, raw)
@@ -579,5 +603,397 @@ func TestAPIWorkCoffeeSleepWake(t *testing.T) {
 	asleepUntil, ok := body["asleep_until"].(float64)
 	if !ok || asleepUntil != minute+480 {
 		t.Fatalf("asleep_until = %v, want %v (an in-game minute)", body["asleep_until"], minute+480)
+	}
+}
+
+// TestAPISleepWakeAtResolvesAgainstTheRunsOwnClockOnADayAfterDay0 is the fix
+// for a finding: the new screen's Sleep sheet only ever has a wall-clock
+// time (a native <input type="time">), not an absolute in-game minute, and
+// posting that minute-of-day directly as `until_min` only happens to work on
+// day 0 — every day after, it's a minute already in the past. `wake_at`
+// resolves it server-side, against the run's own minute, the same way the
+// classic view's sleep form always has (game.SleepUntilClock).
+func TestAPISleepWakeAtResolvesAgainstTheRunsOwnClockOnADayAfterDay0(t *testing.T) {
+	ts, g := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "sleepwakeat@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	// Cross into day 2 directly through the engine (this harness's Now is
+	// frozen, so there's no real waiting to do it through the API).
+	ctx := context.Background()
+	rec, err := g.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Run.CatchUp(rec.Run.WallAtMinute(2880+60), 0) // day 2, 7am (2880 = day 2's dawn)
+	if err := g.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	_, before := apiGet(t, c, ts.URL+"/api/run/"+runID)
+	minute, _ := before["clock"].(map[string]any)["minute"].(float64)
+	if minute < 2880 {
+		t.Fatalf("expected to be on day 2 or later, minute = %v", minute)
+	}
+
+	// "09:00" posted as `wake_at`, the way dock.js's native time input
+	// posts it, on a day where that minute-of-day (540) is already in T's
+	// past (minute > 1440).
+	status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/sleep", map[string]any{"wake_at": "09:00"})
+	if status != 200 {
+		t.Fatalf("sleep with wake_at: %d %v", status, state)
+	}
+	body, _ := state["body"].(map[string]any)
+	asleepUntil, ok := body["asleep_until"].(float64)
+	if !ok {
+		t.Fatalf("no asleep_until in response: %v", state)
+	}
+	// 09:00 midnight-based is minute-of-day 540 (engine.MinuteOfDay, which
+	// shifts T by the 6am day-origin: (T+360) mod 1440, not T mod 1440
+	// directly) — the next occurrence after the current minute, same day
+	// since 9am is still ahead of the 7am this run is at.
+	wantMinuteOfDay := int64(9 * 60)
+	if got := (int64(asleepUntil) + 360) % 1440; got != wantMinuteOfDay {
+		t.Fatalf("asleep_until's minute-of-day = %v, want %v (9am)", got, wantMinuteOfDay)
+	}
+	if asleepUntil <= minute {
+		t.Fatalf("asleep_until = %v must be after the current minute %v, not a stale day-0 minute", asleepUntil, minute)
+	}
+}
+
+// ---------- home widgets (§7.2, §13's `home` route) ----------
+
+func TestAPIHomeDefaultsWidgetsPersistAndSyncMoneyPin(t *testing.T) {
+	ts, _ := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "home@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	// A new run starts with the default set (§14 milestone 3's test) and no
+	// Money widget, so opening the bank still costs a check.
+	status, state := apiGet(t, c, ts.URL+"/api/run/"+runID)
+	if status != 200 {
+		t.Fatalf("get: %d", status)
+	}
+	home, _ := state["home"].([]any)
+	if len(home) != 3 || home[0] != "today" || home[1] != "whiteboard" || home[2] != "phases" {
+		t.Fatalf("expected the default home (today, whiteboard, phases), got %v", home)
+	}
+	if pinned, _ := state["pinned"].([]any); containsAny(pinned, "money") {
+		t.Fatalf("money should not be pinned by default: %v", pinned)
+	}
+	if state["money"] != nil {
+		t.Fatalf("money should not be visible unpinned: %v", state["money"])
+	}
+	assertBankOpenCosts(t, c, ts.URL, runID, 3) // §14 milestone 3: 3 min without the Money widget
+
+	// Adding the Money widget pins money in the same call (§7.2: "Money is
+	// the pin"): it shows up unmasked without a separate /balance check.
+	status, state = apiPost(t, c, ts.URL+"/api/run/"+runID+"/home",
+		map[string]any{"widgets": []string{"money", "today", "whiteboard"}})
+	if status != 200 {
+		t.Fatalf("home: %d %v", status, state)
+	}
+	home, _ = state["home"].([]any)
+	if len(home) != 3 || home[0] != "money" {
+		t.Fatalf("home did not save the new order: %v", home)
+	}
+	if pinned, _ := state["pinned"].([]any); !containsAny(pinned, "money") {
+		t.Fatalf("adding the Money widget should pin money: %v", pinned)
+	}
+	if state["money"] == nil {
+		t.Fatalf("money should be visible once pinned")
+	}
+	assertBankOpenCosts(t, c, ts.URL, runID, 0) // free once the Money widget is on home
+
+	// The layout survives a fresh read (a reload), and removing the widget
+	// unpins money again.
+	_, reread := apiGet(t, c, ts.URL+"/api/run/"+runID)
+	if home, _ := reread["home"].([]any); len(home) != 3 || home[0] != "money" {
+		t.Fatalf("home did not survive a reload: %v", home)
+	}
+	status, state = apiPost(t, c, ts.URL+"/api/run/"+runID+"/home", map[string]any{"widgets": []string{"today"}})
+	if status != 200 {
+		t.Fatalf("home: %d %v", status, state)
+	}
+	if pinned, _ := state["pinned"].([]any); containsAny(pinned, "money") {
+		t.Fatalf("removing the Money widget should unpin money: %v", pinned)
+	}
+	if state["money"] != nil {
+		t.Fatalf("money should be hidden again once unpinned: %v", state["money"])
+	}
+	assertBankOpenCosts(t, c, ts.URL, runID, 3) // costs a check again once removed
+}
+
+// assertBankOpenCosts posts /open {channel:"bank"} and asserts clock.minute
+// moved by exactly want minutes: §14 milestone 3's own check, that opening
+// Bank is free with the Money widget on home and costs a check again once
+// it is removed, not just that the pinned/money fields look right.
+func assertBankOpenCosts(t *testing.T, c *http.Client, base, runID string, want int64) {
+	t.Helper()
+	_, before := apiGet(t, c, base+"/api/run/"+runID)
+	minBefore, _ := before["clock"].(map[string]any)["minute"].(float64)
+	status, after := apiPost(t, c, base+"/api/run/"+runID+"/open", map[string]any{"channel": "bank"})
+	if status != 200 {
+		t.Fatalf("open bank: %d %v", status, after)
+	}
+	minAfter, _ := after["clock"].(map[string]any)["minute"].(float64)
+	if got := int64(minAfter - minBefore); got != want {
+		t.Fatalf("opening bank moved the clock by %d minutes, want %d", got, want)
+	}
+}
+
+// TestAPIHomeEmptiedOnPurposeStaysEmpty is the nil-vs-empty distinction
+// game.HomeOf relies on: a player who removes every widget must not find the
+// defaults back on the next load, the way "never touched the picker" would.
+func TestAPIHomeEmptiedOnPurposeStaysEmpty(t *testing.T) {
+	ts, _ := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "emptyhome@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/home", map[string]any{"widgets": []string{}})
+	if status != 200 {
+		t.Fatalf("home: %d %v", status, state)
+	}
+	if home, _ := state["home"].([]any); len(home) != 0 {
+		t.Fatalf("expected an empty home right after clearing it, got %v", home)
+	}
+	_, reread := apiGet(t, c, ts.URL+"/api/run/"+runID)
+	if home, _ := reread["home"].([]any); len(home) != 0 {
+		t.Fatalf("an emptied home should stay empty on reload, not revert to the defaults: %v", home)
+	}
+}
+
+// TestPinWithoutHomeStillShowsMoneyOnHome guards a finding: /pin (and the
+// classic view's own pin/unpin forms) can flip the money pin without ever
+// touching Home, so the two could disagree — and the next Edit home save,
+// built from a widget list that never had money in it because of that, would
+// silently unpin money again.
+func TestPinWithoutHomeStillShowsMoneyOnHome(t *testing.T) {
+	ts, _ := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "pinsync@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/pin", map[string]any{"key": "money", "pinned": true})
+	if status != 200 {
+		t.Fatalf("pin: %d %v", status, state)
+	}
+	home, _ := state["home"].([]any)
+	if !containsAny(home, "money") {
+		t.Fatalf("home should show money once pinned by /pin alone, got %v", home)
+	}
+
+	// Saving back exactly the list this response showed (money included, as
+	// the Edit home picker itself would send) must keep money pinned, not
+	// drop it.
+	widgets := make([]string, len(home))
+	for i, w := range home {
+		widgets[i] = w.(string)
+	}
+	status, state = apiPost(t, c, ts.URL+"/api/run/"+runID+"/home", map[string]any{"widgets": widgets})
+	if status != 200 {
+		t.Fatalf("home: %d %v", status, state)
+	}
+	if pinned, _ := state["pinned"].([]any); !containsAny(pinned, "money") {
+		t.Fatalf("saving the reconciled home list should keep money pinned: %v", pinned)
+	}
+}
+
+func containsAny(xs []any, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------- beats: every LogEntry.Kind the engine emits maps to something
+// (docs/GAME_SCREEN.md §10's kind vocabulary), not just narration/look/event
+// ----------
+
+func TestAPIBeatsMapAnswerAndLedgerKinds(t *testing.T) {
+	ts, g := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "beatkinds@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	ctx := context.Background()
+	rec, err := g.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A call/walk-in's Accept/Decline narration is the live conversation
+	// itself, logged as an "answer" beat at once; any other channel's
+	// narration is the other side's reply, scheduled to arrive later instead
+	// (resolveAsk) — so this needs to be a walk-in to get an answer beat now.
+	rec.Run.Inbox = append(rec.Run.Inbox, engine.Message{Channel: "walkin", Sender: "A Friend", State: engine.MsgUnread,
+		Opened: true, Ask: &engine.Ask{Question: "Coming?",
+			Accept:  []engine.Outcome{{Weight: 1, Narration: "Great, see you then."}},
+			Decline: []engine.Outcome{{Weight: 1, Narration: "Ok, next time."}}}})
+	if err := g.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+
+	status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/answer", map[string]any{"id": "t0", "choice": "accept"})
+	if status != 200 {
+		t.Fatalf("answer: %d %v", status, state)
+	}
+	if !beatsHaveKind(state["beats"], "answer", "Great, see you then.") {
+		t.Fatalf("expected an answer-kind beat, got %v", state["beats"])
+	}
+
+	// Cross a dawn directly through the engine (this test harness's Now is
+	// frozen, so there's no real waiting to do it through the API) and check
+	// the ledger card comes through with kind "ledger", not blank.
+	rec, err = g.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Run.CatchUp(rec.Run.WallAtMinute(1440+60), 0)
+	if err := g.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	_, state = apiGet(t, c, ts.URL+"/api/run/"+runID)
+	if !beatsHaveKind(state["beats"], "ledger", "") {
+		t.Fatalf("expected a ledger-kind beat after dawn, got %v", state["beats"])
+	}
+}
+
+func beatsHaveKind(beats any, kind, outcome string) bool {
+	list, _ := beats.([]any)
+	for _, b := range list {
+		bm, _ := b.(map[string]any)
+		if bm["kind"] != kind {
+			continue
+		}
+		if outcome == "" || bm["outcome"] == outcome {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------- answer: pickup and let_go alongside accept/decline (§4.4, §13)
+// ----------
+
+func TestAPIAnswerAcceptsPickupAndLetGo(t *testing.T) {
+	ts, g := newTestServer(t)
+	defer ts.Close()
+	c := client(t)
+	apiLogin(t, ts.URL, c, "answerchoices@example.com")
+	runID := apiStartRun(t, ts.URL, c, "3600000")
+
+	ctx := context.Background()
+	rec, err := g.Store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Run.Inbox = append(rec.Run.Inbox,
+		// t0: a ringing call, answered with "pickup" (the same engine choice
+		// as "accept", under the button label a call actually uses).
+		engine.Message{Channel: "call", State: engine.MsgUnread,
+			Ask: &engine.Ask{Question: "Pick up?", Accept: []engine.Outcome{{Weight: 1}}, Decline: []engine.Outcome{{Weight: 1}}}},
+		// t1: a paper, let go with "let_go" (§13's replacement for /todo).
+		engine.Message{Channel: "paper", Text: "Renew the domain", State: engine.MsgUnread, Opened: true},
+	)
+	if err := g.Store.PutRun(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+
+	if status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/answer", map[string]any{"id": "t0", "choice": "pickup"}); status != 200 {
+		t.Fatalf("pickup: %d %v", status, state)
+	}
+	rec, _ = g.Store.GetRun(ctx, runID)
+	if rec.Run.Inbox[0].State != engine.MsgAnswered {
+		t.Fatalf("pickup should answer the call like accept would: %+v", rec.Run.Inbox[0])
+	}
+
+	if status, state := apiPost(t, c, ts.URL+"/api/run/"+runID+"/answer", map[string]any{"id": "t1", "choice": "let_go"}); status != 200 {
+		t.Fatalf("let_go: %d %v", status, state)
+	}
+	rec, _ = g.Store.GetRun(ctx, runID)
+	if rec.Run.Inbox[1].State != engine.MsgLetGo {
+		t.Fatalf("let_go should let the paper go: %+v", rec.Run.Inbox[1])
+	}
+
+	if status, _ := apiPost(t, c, ts.URL+"/api/run/"+runID+"/answer", map[string]any{"id": "t1", "choice": "go"}); status != http.StatusBadRequest {
+		t.Fatalf("'go' (a meeting) isn't modelled yet; expected 400, got %d", status)
+	}
+}
+
+// ---------- busy.late (§3.4: "if the model is slower than the move, the
+// block reads 'running late' until it answers") ----------
+
+func TestApiBusyOfReadsLateAgainstThePromisedMinutes(t *testing.T) {
+	run := engine.NewRun("r1", 1, 0, engine.Player{Idea: "x"})
+	run.Busy = &engine.Busy{Kind: "move", StartMin: run.CurrentMin, UntilMin: run.CurrentMin}
+	acting := &game.Acting{Text: "sketch the checkout screens", GiveMin: 60}
+
+	b := apiBusyOf(run, acting)
+	wantUntil := run.Busy.StartMin + 60
+	if b == nil || b.Late || b.UntilMin != wantUntil {
+		t.Fatalf("not late yet: %+v, want until_min %d", b, wantUntil)
+	}
+
+	run.CurrentMin = wantUntil + 1
+	if b := apiBusyOf(run, acting); !b.Late {
+		t.Fatalf("expected late once the promised minutes passed: %+v", b)
+	}
+
+	// "As long as it takes" (GiveMin <= 0) never reads late.
+	acting.GiveMin = 0
+	if b := apiBusyOf(run, acting); b.Late || b.UntilMin != 0 {
+		t.Fatalf("an uncapped move should never be late: %+v", b)
+	}
+
+	// A GiveMin over the AsLongAsMinutes ceiling reads the ceiling, not the
+	// raw request: applyMove itself clamps a landed move there regardless
+	// of any time-stretch, so promising more would read "running late"
+	// long after the move could actually have finished (finding).
+	run.CurrentMin = run.Busy.StartMin
+	acting.GiveMin = 10_000
+	wantCeiling := run.Busy.StartMin + engine.DefaultTuning.AsLongAsMinutes
+	if b := apiBusyOf(run, acting); b.UntilMin != wantCeiling {
+		t.Fatalf("until_min = %d, want the AsLongAsMinutes ceiling %d", b.UntilMin, wantCeiling)
+	}
+}
+
+// ---------- apps (§7.3, §13: "one row per channel that has ever had
+// something arrive, with its unread count") ----------
+
+// TestAPIAppsOfDedupesAChannelWhoseFirstMessageWasAlreadyRead guards a bug
+// where the "seen this channel already" check was keyed off the same map as
+// the unread count: a channel's first message being already-read (or
+// answered/missed) meant its map entry was never created, so every later
+// message on that channel re-appended a duplicate row instead of just
+// bumping one row's count.
+func TestAPIAppsOfDedupesAChannelWhoseFirstMessageWasAlreadyRead(t *testing.T) {
+	inbox := []engine.MessageView{
+		{ID: "t1", Channel: "whatsapp", State: engine.MsgAnswered},
+		{ID: "t2", Channel: "whatsapp", State: engine.MsgUnread},
+		{ID: "t3", Channel: "whatsapp", State: engine.MsgUnread},
+		{ID: "t4", Channel: "email", State: engine.MsgRead},
+	}
+	apps := apiAppsOf(inbox)
+	if len(apps) != 2 {
+		t.Fatalf("expected one row per channel (2), got %d: %+v", len(apps), apps)
+	}
+	byChannel := map[string]apiApp{}
+	for _, a := range apps {
+		byChannel[a.Channel] = a
+	}
+	if wa := byChannel["whatsapp"]; wa.Unread != 2 || wa.Label != "WhatsApp" {
+		t.Fatalf("whatsapp row: %+v, want unread 2", wa)
+	}
+	if em := byChannel["email"]; em.Unread != 0 || em.Label != "Mail" {
+		t.Fatalf("email row: %+v, want unread 0", em)
 	}
 }

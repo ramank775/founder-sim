@@ -2,7 +2,7 @@
 // Everything else imports `html` (htm bound to Preact's h) and the signal
 // primitives from here, so there is exactly one htm.bind(h) call.
 import { h, render, Fragment } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import htm from "htm";
 import { signal, computed, effect, batch, useSignalEffect } from "@preact/signals";
 
@@ -12,6 +12,7 @@ export {
   render,
   Fragment,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   signal,

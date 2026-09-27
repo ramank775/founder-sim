@@ -94,13 +94,12 @@ func (s *Server) routes() {
 	m.Handle("/bridge/", bridge.Handler(s.Hub, s.Game.Store))
 	m.HandleFunc("GET /new", s.withPlayer(s.newRun, true))
 	m.HandleFunc("POST /new", s.withPlayer(s.newRunSubmit, true))
-	// The new screen (docs/GAME_SCREEN.md §7) is designed separately and
-	// lands in milestone 3; until then GET /run/{id} serves the classic,
-	// server-rendered view, kept at parity with the engine on this branch.
-	// gamePage (the Four Watches Preact board) and its static files are left
-	// in place but unrouted: they predate the minute clock and would not
-	// work against it.
-	m.HandleFunc("GET /run/{id}", s.withRun(s.runPage))
+	// Milestone 3 (docs/GAME_SCREEN.md §14): GET /run/{id} is the new screen
+	// again — a standalone shell that gets all its state from the JSON API
+	// (gamePage) — and the classic, server-rendered view moves to its own
+	// /classic path, kept around at parity until the new screen is too and
+	// this whole view (run.html and its routes) is deleted.
+	m.HandleFunc("GET /run/{id}", s.withRun(s.gamePage))
 	m.HandleFunc("GET /run/{id}/classic", s.withRun(s.runPage))
 	s.apiRoutes()
 	sub, err := fs.Sub(staticFS, "static")

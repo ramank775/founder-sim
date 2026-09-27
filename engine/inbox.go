@@ -256,7 +256,7 @@ func (r *Run) AnswerAsk(t int64, idx int, choice string) (Result, error) {
 		return res, fmt.Errorf("nothing to answer")
 	}
 	if m.State == MsgAnswered || m.State == MsgMissed || m.State == MsgLetGo {
-		return res, fmt.Errorf("already closed")
+		return res, ErrAlreadyClosed
 	}
 	if choice != "accept" && choice != "decline" {
 		return res, fmt.Errorf("choice must be accept or decline")
@@ -295,7 +295,7 @@ func (r *Run) CloseMessage(i int) error {
 		return err
 	}
 	if m.State == MsgLetGo || m.State == MsgAnswered || m.State == MsgMissed {
-		return fmt.Errorf("already closed")
+		return ErrAlreadyClosed
 	}
 	m.State = MsgAnswered
 	m.Opened = true
@@ -314,7 +314,7 @@ func (r *Run) LetGo(i int) error {
 		return fmt.Errorf("only a paper can be let go")
 	}
 	if m.State == MsgLetGo || m.State == MsgAnswered || m.State == MsgMissed {
-		return fmt.Errorf("already closed")
+		return ErrAlreadyClosed
 	}
 	m.State = MsgLetGo
 	m.Opened = true
@@ -469,20 +469,36 @@ func (r *Run) TouchMessage(idx int) {
 // Open is the player checking an app (§3.3, §7.3): the channel's own cost (3
 // min if Content doesn't say, so an old test with none wired still works),
 // marking every arrived message in it read and rolling the doomscroll check
-// on a feed channel (§3.3). Allowed mid-move (§3.4).
+// on a feed channel (§3.3). Allowed mid-move (§3.4). "phone" is the one Apps
+// tile for both a live call and a walk-in (§7.3's channel table): it checks
+// both channels for the one charge the tile promises, rather than the
+// player paying twice for what is shown as a single app (finding).
 func (r *Run) Open(t int64, channel string) (int64, error) {
 	if err := r.AutoWake(t); err != nil {
 		return 0, err
 	}
+	billOn := channel
+	if channel == "phone" {
+		billOn = "call"
+	}
 	openMin, feed := int64(3), false
 	if r.Content != nil {
-		if ch, ok := r.Content.Channels[channel]; ok {
+		if ch, ok := r.Content.Channels[billOn]; ok {
 			openMin, feed = ch.OpenMin, ch.Feed
 		}
 	}
 	for i := range r.Inbox {
 		m := &r.Inbox[i]
-		if m.Channel != channel || m.At > r.CurrentMin {
+		matches := m.Channel == channel || (channel == "phone" && (m.Channel == "call" || m.Channel == "walkin"))
+		if !matches || m.At > r.CurrentMin {
+			continue
+		}
+		// A live call or a visitor still inside its ring/wait window isn't
+		// something to "open" yet — it's ringing (§4.3, §7.5's banner).
+		// Marking it read here hid the banner (which keys off state ==
+		// "unread") and let it expire unanswered while the player looked at
+		// the very app meant to show it (finding).
+		if (m.Channel == "call" || m.Channel == "walkin") && m.State == MsgUnread && t < m.expireAt() {
 			continue
 		}
 		if m.State == MsgUnread {
@@ -562,7 +578,7 @@ func (r *Run) SettleAsk(idx int, choice string) (Result, error) {
 		return Result{ChosenOutcome: -1}, fmt.Errorf("nothing to settle")
 	}
 	if m.State == MsgAnswered || m.State == MsgMissed || m.State == MsgLetGo {
-		return Result{ChosenOutcome: -1}, fmt.Errorf("already closed")
+		return Result{ChosenOutcome: -1}, ErrAlreadyClosed
 	}
 	if choice != "accept" && choice != "decline" {
 		return Result{ChosenOutcome: -1}, fmt.Errorf("settle must be accept or decline")

@@ -232,6 +232,7 @@ func (r *Run) dawn(rep *DayReport) {
 	r.ledgerCard(r.CurrentDay - 1)
 	r.theFirst(rep)
 	r.dealDay()
+	r.markChapter()
 }
 
 // tick runs everything the world may do at minute t: the body, the

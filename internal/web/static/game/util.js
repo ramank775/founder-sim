@@ -1,77 +1,103 @@
-// util.js — pure helpers: the clock math from docs/GAME_SCREEN.md §4, money
-// formatting, sentence splitting for the reading-pace reveal, and the
-// reduced-motion check. No DOM, no signals, easy to eyeball against the spec.
+// util.js — pure helpers for the phone screen (docs/GAME_SCREEN.md §3, §7,
+// §8): the minute clock's real-time estimate, time/weekday formatting, the
+// night tint, Indian rupee grouping and the reading-pace reveal. No DOM, no
+// signals, easy to eyeball against the spec.
 
-export const WATCH_NAMES = ["Morning", "Afternoon", "Evening", "Night"];
-export const WATCH_LABELS = [
-  "Morning · 6 am",
-  "Afternoon · noon",
-  "Evening · 6 pm",
-  "Night · midnight",
-];
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-export function clampWatch(w) {
-  return Math.min(3, Math.max(0, w | 0));
+// addDaysISO shifts an ISO date ("2026-10-01") by whole days without a
+// timezone ever entering the arithmetic (UTC noon avoids DST-style
+// off-by-ones in browsers that still apply a local offset to a bare date).
+export function addDaysISO(iso, days) {
+  const d = new Date(iso + "T12:00:00Z");
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
 }
 
-// deriveClock implements §4's live-clock formula:
-//   f = 1 - (next_day_at_ms - serverNow) / time_scale_ms
-//   watch = floor(4f), fuse = 4f - floor(4f)
-//   countdown = ((floor(4f)+1)/4 - f) * time_scale_ms
-export function deriveClock(clock, serverNowMs) {
-  const scale = clock.time_scale_ms || 1;
-  const f = 1 - (clock.next_day_at_ms - serverNowMs) / scale;
-  const raw = 4 * f;
-  const watch = clampWatch(Math.floor(raw));
-  const fuse = Math.min(1, Math.max(0, raw - Math.floor(raw)));
-  const countdownMs = Math.max(0, ((Math.floor(raw) + 1) / 4 - f) * scale);
-  const gameMinutes = ((6 * 60 + f * 24 * 60) % (24 * 60) + 24 * 60) % (24 * 60);
-  return { f, watch, fuse, countdownMs, gameMinutes };
+export function weekdayOf(iso) {
+  return WEEKDAYS[new Date(iso + "T12:00:00Z").getUTCDay()];
 }
 
-// fuseForWatch gives a specific watch's own fill fraction, saturating at 1
-// once real time has passed it — this is what lets an "under way" watch's
-// bar keep drawing all the way over while the world holds (§3.4).
-export function fuseForWatch(clock, serverNowMs, w) {
-  const scale = clock.time_scale_ms || 1;
-  const dayStart = clock.next_day_at_ms - scale;
-  const watchStart = dayStart + w * (scale / 4);
-  return Math.min(1, Math.max(0, (serverNowMs - watchStart) / (scale / 4)));
-}
-
-export function formatTimeOfDay(gameMinutes) {
-  let mins = Math.round(gameMinutes) % (24 * 60);
-  if (mins < 0) mins += 24 * 60;
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
+// fmtClock renders a minute-of-day (0 = midnight) as "8:35 am", matching
+// engine.ClockString so UI-formatted times read the same as narrated ones.
+export function fmtClock(minuteOfDay) {
+  let m = Math.round(minuteOfDay) % 1440;
+  if (m < 0) m += 1440;
+  const h = Math.floor(m / 60);
+  const mm = m % 60;
   const ampm = h < 12 ? "am" : "pm";
   let h12 = h % 12;
   if (h12 === 0) h12 = 12;
-  return `${h12}:${String(m).padStart(2, "0")} ${ampm}`;
+  return `${h12}:${String(mm).padStart(2, "0")} ${ampm}`;
 }
 
-export function formatCountdown(ms, watch) {
-  const totalSec = Math.max(0, Math.round(ms / 1000));
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  const mmss = `${m}:${String(s).padStart(2, "0")}`;
-  return watch === 3 ? `dawn in ${mmss}` : mmss;
+// minuteOfDay converts T (in-game minutes since 6am day 0, §3.1) to a
+// midnight-based minute-of-day.
+export function minuteOfDay(t) {
+  return (((t + 360) % 1440) + 1440) % 1440;
 }
 
-// formatUnderWay is the "under way" card's live line, ticking in in-game
-// minutes (24 game-minutes per real minute at the default scale), or
-// "running late" once the watch's own end has passed.
-export function formatUnderWay(acting, serverNowMs, timeScaleMs) {
-  if (serverNowMs > acting.ends_at_ms) return "running late";
-  const elapsedReal = Math.max(0, serverNowMs - acting.since_ms);
-  const gameMinPerRealMs = 24 * 60 / (timeScaleMs || 1);
-  const gameMin = Math.round(elapsedReal * gameMinPerRealMs);
-  if (gameMin < 60) return `under way · ${gameMin} min`;
-  return `under way · ${Math.floor(gameMin / 60)} h ${gameMin % 60} min`;
+export function dayOf(t) {
+  return Math.floor(t / 1440);
 }
 
-// rupees mirrors engine.Rupees / the old web.commas: Indian digit grouping,
-// last 3 then pairs, with the ₹ sign.
+// dayTimeString is the top bar's own string (§7.1, §8): "Day 12 · Thu · 9:10 pm".
+export function dayTimeString(state) {
+  return `Day ${state.day} · ${weekdayOf(state.clock.date)} · ${fmtClock(minuteOfDay(state.clock.minute))}`;
+}
+
+// fmtAt renders an arbitrary T minute (a due date, a promised date) as
+// "Sat 6:00 pm": the weekday is derived from the *current* day's calendar
+// date plus the day offset, since the wire never carries StartDate (§13
+// leaves it hidden on purpose — only clock.date, for today, crosses over).
+export function fmtAt(state, t) {
+  const deltaDays = dayOf(t) - state.day;
+  const iso = addDaysISO(state.clock.date, deltaDays);
+  return `${weekdayOf(iso)} ${fmtClock(minuteOfDay(t))}`;
+}
+
+// minutesPerMs is how many in-game minutes one real millisecond is worth at
+// the run's current time scale (§3.1).
+export function minutesPerMs(state) {
+  return 1440 / (state.clock.time_scale_ms || 3600000);
+}
+
+// estimateMinute is T ticking forward in real time between polls (§3.1),
+// frozen at the last known value while paused so nothing creeps ahead of a
+// clock the server has actually stopped.
+export function estimateMinute(state, nowMs) {
+  if (state.clock.paused) return state.clock.minute;
+  const elapsed = Math.max(0, nowMs - state.clock.now_ms);
+  return state.clock.minute + elapsed * minutesPerMs(state);
+}
+
+export function clamp(n, lo, hi) {
+  return Math.min(hi, Math.max(lo, n));
+}
+
+export function classNames(...xs) {
+  return xs.filter(Boolean).join(" ");
+}
+
+export function initials(name) {
+  if (!name) return "?";
+  const parts = name.trim().split(/\s+/);
+  const a = parts[0] ? parts[0][0] : "";
+  const b = parts.length > 1 ? parts[parts.length - 1][0] : "";
+  return (a + b).toUpperCase();
+}
+
+// nightAlpha is the night tint's own strength at a given hour (§7's "light +
+// night tint that follows the in-game hour"): none through the day, full
+// from 10pm to 4am, fading over the two hours either side.
+export function nightAlpha(hour) {
+  const fadeIn = clamp((hour - 20) / 2, 0, 1); // 8pm -> 10pm
+  const fadeOut = clamp((6 - hour) / 2, 0, 1); // 4am -> 6am
+  const late = hour >= 20 ? fadeIn : hour <= 6 ? fadeOut : 0;
+  return clamp(late, 0, 1);
+}
+
+// rupees mirrors engine.Rupees: Indian digit grouping, last 3 then pairs.
 export function rupees(n) {
   const neg = n < 0;
   let s = String(Math.trunc(Math.abs(n)));
@@ -89,8 +115,6 @@ export function rupees(n) {
   return (neg ? "-" : "") + "₹" + s;
 }
 
-// sentences splits reveal prose on sentence boundaries for the reading-pace
-// animation (§6): "next sentence after max(350ms, 60ms × words)".
 export function sentences(text) {
   if (!text) return [];
   return text
@@ -116,3 +140,36 @@ export function truncate(s, n) {
   if (!s) return "";
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
 }
+
+// giveItMinutes is the dock's own duration ladder for a plain own-words move
+// (§3.4, §7.5): 0 stands for "As long as it takes" (8h fresh budget).
+export const GIVE_IT = [
+  { min: 15, label: "15 min" },
+  { min: 30, label: "30 min" },
+  { min: 60, label: "1 h" },
+  { min: 120, label: "2 h" },
+  { min: 180, label: "3 h" },
+  { min: 240, label: "4 h" },
+  { min: 0, label: "As long as it takes" },
+];
+
+export const WORK_LENGTHS = [
+  { min: 30, label: "30 min" },
+  { min: 60, label: "1 h" },
+  { min: 120, label: "2 h" },
+  { min: 180, label: "3 h" },
+  { min: 240, label: "4 h" },
+];
+
+export const DEFAULT_HOME = ["today", "whiteboard", "phases"];
+export const ALL_WIDGETS = ["today", "whiteboard", "ahead", "money", "phases", "people", "documents", "storyline"];
+export const WIDGET_LABEL = {
+  today: "Today",
+  whiteboard: "Whiteboard",
+  ahead: "Ahead",
+  money: "Money",
+  phases: "Phases",
+  people: "People",
+  documents: "Documents",
+  storyline: "Storyline",
+};

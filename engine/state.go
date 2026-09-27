@@ -136,6 +136,15 @@ type MissedThing struct {
 	Resurfaced bool   `json:"resurfaced"`
 }
 
+// ChapterMark is one entry in the Storyline widget's history (§7.2): the
+// first day the run reached a new chapter (SPEC §4: ideation, building,
+// zero_to_one). Never hidden — it's the arc the founder is living, not a
+// fact about the world.
+type ChapterMark struct {
+	Day  int    `json:"day"`
+	Name string `json:"name"`
+}
+
 // Exit records how the run ended. Only the founder ends a run.
 type Exit struct {
 	Type  string `json:"type"` // sold | shutdown | walked_away
@@ -192,11 +201,14 @@ type Run struct {
 	// Inbox is the engine's account of what people and offices want (was
 	// Todos; old todos are Channel "paper"): docs/GAME_SCREEN.md §4.1. Public
 	// ids stay "t{index}" (MsgIndex).
-	Inbox   []Message     `json:"inbox"`
-	Missed  []MissedThing `json:"missed"`
-	Log     []LogEntry    `json:"log"`
-	RollSeq uint64        `json:"roll_seq"` // number of RNG draws so far; makes the RNG replayable
-	Plugins []string      `json:"plugins"`  // plugins enabled for this run (opt-in per run)
+	Inbox  []Message     `json:"inbox"`
+	Missed []MissedThing `json:"missed"`
+	// Chapters is the Storyline widget's chapter-mark history (§7.2), grown
+	// once per dawn only when Chapter() actually changed since the last mark.
+	Chapters []ChapterMark `json:"chapters,omitempty"`
+	Log      []LogEntry    `json:"log"`
+	RollSeq  uint64        `json:"roll_seq"` // number of RNG draws so far; makes the RNG replayable
+	Plugins  []string      `json:"plugins"`  // plugins enabled for this run (opt-in per run)
 	// Heat is calm|storm (§4.6), flipped at dawn. Hidden: never leaves View().
 	Heat string `json:"heat,omitempty"`
 
@@ -253,8 +265,37 @@ func NewRun(id string, seed int64, startedAt int64, p Player) *Run {
 			Money:   p.Savings,
 			Metrics: map[string]int{},
 		},
-		Heat: "calm",
+		Heat:     "calm",
+		Chapters: []ChapterMark{{Day: 0, Name: "ideation"}},
 	}
+}
+
+// Chapter is the story chapter the run is currently in (SPEC.md §4, "Chapters
+// for v1"): ideation until the product is being built, building until there
+// are users. Moved here from the game package (it was internal/game's own
+// chapterFor) so dawn can also use it to grow Chapters, without a second copy
+// of the rule.
+func (r *Run) Chapter() string {
+	switch {
+	case r.World.Users > 0:
+		return "zero_to_one"
+	case r.World.Build.Phase > 0:
+		return "building"
+	default:
+		return "ideation"
+	}
+}
+
+// markChapter appends a Storyline chapter mark (§7.2) the first dawn a new
+// chapter is reached; a no-op every other day, and the first call ever
+// (Chapters starts seeded by NewRun/Migrate) so it only ever grows on an
+// actual change.
+func (r *Run) markChapter() {
+	name := r.Chapter()
+	if len(r.Chapters) > 0 && r.Chapters[len(r.Chapters)-1].Name == name {
+		return
+	}
+	r.Chapters = append(r.Chapters, ChapterMark{Day: r.CurrentDay, Name: name})
 }
 
 // AskView is a message's Ask, leak-safe: never the Accept/Decline branches
@@ -410,6 +451,15 @@ func (r *Run) View() PlayerView {
 				mv.Ask = &AskView{Question: m.Ask.Question, WorkMin: m.Ask.WorkMin, DueAt: m.DueAt}
 			}
 			mv.Ledger = r.threadLedger(m.Thread, i)
+		} else if m.Ask != nil && m.State == MsgUnread && (m.Channel == "call" || m.Channel == "walkin") && r.CurrentMin < m.expireAt() {
+			// A ringing call or a visitor at the door (§4.3, §7.5's banners)
+			// needs its Accept button's minutes right now — there is nothing
+			// to "open" yet, it's live. Everything else — the question itself,
+			// any due date — stays hidden the same way Subject and Text do
+			// until it is picked up (§13's "Left out": "the ask of an
+			// unopened message" and "a call's text before it is picked up";
+			// finding: WorkMin is the only field the banner reads).
+			mv.Ask = &AskView{WorkMin: m.Ask.WorkMin}
 		}
 		v.Inbox = append(v.Inbox, mv)
 	}
@@ -486,6 +536,14 @@ func (r *Run) Migrate(raw []byte) {
 	// replay (finding, milestone 2 review).
 	if r.LastDawnDay == 0 && r.CurrentDay > 0 {
 		r.LastDawnDay = r.CurrentDay
+	}
+
+	// Chapters is new; a save from before it unmarshals it as nil, same
+	// reasoning as LastDawnDay above (it must not be gated on the
+	// watch-era-only guard below, or every run saved by milestones 1-2 would
+	// load with an empty Storyline history forever).
+	if len(r.Chapters) == 0 {
+		r.Chapters = []ChapterMark{{Day: r.CurrentDay, Name: r.Chapter()}}
 	}
 
 	if r.StartDate != "" {

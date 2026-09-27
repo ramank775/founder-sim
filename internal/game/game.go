@@ -99,6 +99,7 @@ var (
 	ErrNoSuchPaper   = errors.New("no such paper")
 	ErrPaperAttached = errors.New("that paper is attached to the move in flight")
 	ErrStore         = errors.New("store failure")
+	ErrAlreadyClosed = errors.New("already closed")
 )
 
 func (s *Service) ensureMaps() {
@@ -363,17 +364,6 @@ func (s *Service) learn(ctx context.Context, p *store.Player, run *engine.Run) {
 	}
 }
 
-func chapterFor(run *engine.Run) string {
-	switch {
-	case run.World.Users > 0:
-		return "zero_to_one"
-	case run.World.Build.Phase > 0:
-		return "building"
-	default:
-		return "ideation"
-	}
-}
-
 // ---------- the async API (docs/GAME_SCREEN.md §8) ----------
 
 // withLock loads runID under the service lock, catches it up (the world no
@@ -492,6 +482,22 @@ func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runI
 			// (finding, milestone 2 review).
 			aboutText = m.Ask.Question
 		}
+		if m.Channel == "call" || m.Channel == "walkin" {
+			// Reply… on a ringing call or visitor is a live conversation
+			// under way: its ring window must not run out and hand it to
+			// expireDue while the model still thinks (a slow model, or the
+			// world simply ticking on while it's in flight, §3.1). Extend it
+			// to cover the move's own promised budget, the same ceiling
+			// applyMove itself clamps to; resolveAct closes it outright once
+			// the move lands (finding).
+			guard := giveMin
+			if guard <= 0 || guard > engine.DefaultTuning.AsLongAsMinutes {
+				guard = engine.DefaultTuning.AsLongAsMinutes
+			}
+			if until := now + guard; run.Inbox[idx].UntilMin < until {
+				run.Inbox[idx].UntilMin = until
+			}
+		}
 	}
 
 	var since []engine.LogEntry
@@ -506,7 +512,7 @@ func (s *Service) Act(ctx context.Context, p *store.Player, cfg llm.Config, runI
 	extra := s.pluginContext(ctx, rec)
 	move := run.BeginMove(now, giveMin)
 	in := llm.TurnInput{Run: run, Action: text, Move: move, About: aboutText,
-		SinceLast: since, Extra: extra, Chapter: chapterFor(run)}
+		SinceLast: since, Extra: extra, Chapter: run.Chapter()}
 
 	// Record a provisional Busy right away, not just the acting entry: the
 	// world does not hold while the model thinks, so without this a Work or
@@ -575,12 +581,24 @@ func (s *Service) resolveAct(ctx context.Context, p *store.Player, cfg llm.Confi
 	}
 	res := run.Apply(prop, engine.Source{Kind: "llm"})
 	if aboutOK {
-		// A reply to an ask (Settle, above, may have just closed it) resets
-		// the ignore clock rather than auto-closing (§4.4: "the ask stays
-		// open"); a plain paper taken up closes the way it always has.
-		if run.Inbox[aboutIdx].Ask != nil {
+		switch {
+		case run.Inbox[aboutIdx].Channel == "call" || run.Inbox[aboutIdx].Channel == "walkin":
+			// A call or a visitor already carries its own conversation — the
+			// Reply… was that conversation, not a note left for someone to
+			// read later. TouchMessage only bumps the ignore clock, which
+			// left it "read" but still open; its ring window (Act extended
+			// it to cover the move in flight) would then run past its
+			// expiry the moment that guard let go and the founder would
+			// find the talk they'd just had recorded as a missed call
+			// (finding).
+			_ = run.CloseMessage(aboutIdx) // already closed via todo_close is fine
+		case run.Inbox[aboutIdx].Ask != nil:
+			// A reply to an ask (Settle, above, may have just closed it)
+			// resets the ignore clock rather than auto-closing (§4.4: "the
+			// ask stays open").
 			run.TouchMessage(aboutIdx)
-		} else {
+		default:
+			// A plain paper taken up closes the way it always has.
 			_ = run.CloseMessage(aboutIdx) // already closed via todo_close is fine
 		}
 	}
@@ -808,6 +826,8 @@ func mapBodyErr(err error) error {
 		return ErrBusy
 	case errors.Is(err, engine.ErrAsleep):
 		return ErrAsleep
+	case errors.Is(err, engine.ErrAlreadyClosed):
+		return ErrAlreadyClosed
 	default:
 		return err
 	}

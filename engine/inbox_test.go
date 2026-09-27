@@ -149,6 +149,51 @@ func TestCallRingsThenIsMissedIfUnanswered_PresentVsAway(t *testing.T) {
 	})
 }
 
+// TestViewExposesRingingAskBeforeOpened is the door/call banner's own data
+// (§4.3, §7.5): a live call or visitor needs its Accept button's minutes
+// before there is anything to "open" — it's live right now — but Subject and
+// Text stay hidden either way (§13's "Left out": "a call's text before it is
+// picked up").
+func TestViewExposesRingingAskBeforeOpened(t *testing.T) {
+	r := inboxTestRun(ladderContent())
+	amma := r.findOrCreateArchNPC("amma")
+	r.schedulePendingMessage(500, Message{Channel: "walkin", From: amma.ID, Thread: "th-door",
+		Subject: "hidden subject nobody has read", Text: "hidden text nobody has read",
+		Ask: &Ask{Question: "Coming for dinner?", WorkMin: 45,
+			Accept: []Outcome{{Weight: 1}}, Decline: []Outcome{{Weight: 1}}},
+		IgnoreAfterMin: DefaultTuning.DefaultIgnoreAfterMin})
+	seenAt := r.WallAtMinute(500)
+	r.CatchUp(seenAt, seenAt) // present: the walk-in rings rather than missing at once
+
+	view := r.View()
+	if len(view.Inbox) != 1 {
+		t.Fatalf("expected the ringing walk-in in the view, got %+v", view.Inbox)
+	}
+	mv := view.Inbox[0]
+	// Only WorkMin — the Accept button's own minutes — is exposed before
+	// pickup; the question itself and any due date stay hidden the same way
+	// Subject and Text do (§13's "Left out": "the ask of an unopened
+	// message"; finding, milestone 3 review).
+	if mv.Ask == nil || mv.Ask.WorkMin != 45 {
+		t.Fatalf("a ringing walk-in must expose its ask's work_min before it's opened: %+v", mv.Ask)
+	}
+	if mv.Ask.Question != "" || mv.Ask.DueAt != 0 {
+		t.Fatalf("a ringing walk-in must not expose its question or due date before pickup: %+v", mv.Ask)
+	}
+	if mv.Subject != "" || mv.Text != "" {
+		t.Fatalf("subject/text must stay hidden before pickup: %+v", mv)
+	}
+
+	// Once the ring window has passed unanswered (missed), the ask goes back
+	// to hidden the ordinary, unopened way: there is nothing live to answer
+	// any more.
+	r.CatchUp(r.WallAtMinute(r.Inbox[0].UntilMin+5), seenAt)
+	missedView := r.View().Inbox[0]
+	if missedView.Ask != nil {
+		t.Fatalf("a missed walk-in should not still expose its ask: %+v", missedView)
+	}
+}
+
 func TestWalkinDuringSleepArrivesAtWakeMinute(t *testing.T) {
 	r := inboxTestRun(ladderContent())
 	amma := r.findOrCreateArchNPC("amma")
@@ -821,6 +866,59 @@ func TestOpenMarksTheChannelReadAndLiftsRedactionOnlyThere(t *testing.T) {
 	}
 	if v.Inbox[1].Subject != "" || v.Inbox[1].Text != "" {
 		t.Fatalf("unopened message's content must stay hidden: %+v", v.Inbox[1])
+	}
+}
+
+// TestOpenPhoneChecksBothCallAndWalkinForOneCharge guards a finding: the
+// Phone app tile shows both a call and a walk-in in one list, so opening it
+// must check both channels for the one charge the tile promises, not the
+// call channel's cost twice over.
+func TestOpenPhoneChecksBothCallAndWalkinForOneCharge(t *testing.T) {
+	r := inboxTestRun(&Content{Channels: map[string]ChannelDef{"call": {ID: "call", OpenMin: 1}, "walkin": {ID: "walkin", OpenMin: 1}}})
+	r.Inbox = append(r.Inbox,
+		Message{Channel: "call", State: MsgAnswered, Sender: "Papa"},
+		Message{Channel: "walkin", State: MsgUnread, Sender: "Amma", At: r.CurrentMin},
+	)
+	before := r.CurrentMin
+	minutes, err := r.Open(before, "phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if minutes != 1 {
+		t.Fatalf("opening Phone cost %d minutes, want the channel's own 1 (not the two channels' 1+1)", minutes)
+	}
+	if !r.Inbox[1].Opened || r.Inbox[1].State != MsgRead {
+		t.Fatalf("the walk-in should be marked read/opened too: %+v", r.Inbox[1])
+	}
+}
+
+// TestOpenSkipsALiveRingingCallOrWalkin guards a finding: opening the Phone
+// app (or "call"/"walkin" directly) while something is still ringing must
+// leave it unread — there is nothing to "open" yet, it's live — or the
+// banner disappears (it keys off state == "unread") and the ring expires
+// unanswered while the player is looking straight at it.
+func TestOpenSkipsALiveRingingCallOrWalkin(t *testing.T) {
+	r := inboxTestRun(&Content{Channels: map[string]ChannelDef{"call": {ID: "call", OpenMin: 1}, "walkin": {ID: "walkin", OpenMin: 1}}})
+	r.Inbox = append(r.Inbox, Message{Channel: "call", State: MsgUnread, Sender: "Papa",
+		At: r.CurrentMin, UntilMin: r.CurrentMin + 8,
+		Ask: &Ask{Question: "Pick up?", Accept: []Outcome{{Weight: 1}}, Decline: []Outcome{{Weight: 1}}}})
+
+	if _, err := r.Open(r.CurrentMin, "phone"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Inbox[0].State != MsgUnread || r.Inbox[0].Opened {
+		t.Fatalf("a still-ringing call must stay unread/unopened after opening Phone: %+v", r.Inbox[0])
+	}
+
+	// Once the ring has run out (expireDue, the ordinary tick-time expiry),
+	// opening the app no longer finds anything live to skip.
+	r.CurrentMin += 20
+	r.expireDue(r.CurrentMin)
+	if r.Inbox[0].State != MsgMissed {
+		t.Fatalf("expected the unanswered ring to have expired by now: %+v", r.Inbox[0])
+	}
+	if _, err := r.Open(r.CurrentMin, "phone"); err != nil {
+		t.Fatal(err)
 	}
 }
 

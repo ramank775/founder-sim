@@ -1,12 +1,22 @@
-// game.js — the run screen: docs/GAME_SCREEN.md. A board of four watches,
-// not a chat transcript. This wires the ctx object every component reads
-// and writes, the polling schedule (§4), and the keyboard map (§6).
-import { html, render, signal, useEffect } from "./dom.js";
-import { getState, postJSON } from "./api.js";
-import { deriveClock, fuseForWatch, WATCH_NAMES, prefersReducedMotion } from "./util.js";
-import { Hud, Live } from "./hud.js";
-import { Board, Pile } from "./board.js";
-import { BankSheet, PeopleSheet, ToolSheet, ToolBlocks, MoreSheet, AwaySheet, SheetBar, EndScreen } from "./sheets.js";
+// game.js — the founder's phone (docs/GAME_SCREEN.md §7): state, polling,
+// navigation and the ctx object every screen reads and writes.
+import { html, render, signal } from "./dom.js";
+import * as api from "./api.js";
+import {
+  estimateMinute,
+  minuteOfDay,
+  clamp,
+  nightAlpha,
+  prefersReducedMotion,
+  sentences,
+  sentenceDelayMs,
+  DEFAULT_HOME,
+} from "./util.js";
+import { TopBar, Banners, StampCard, Live, ErrorLine, DevPanel } from "./topbar.js";
+import { Home, PeopleScreen, StorylineScreen } from "./home.js";
+import { Drawer, AppScreen } from "./apps.js";
+import { Dock, OwnWordsSheet, WorkSheet, SleepSheet } from "./dock.js";
+import { EditHomeDialog, AwaySheet, ExitSheet, PauseScreen, EndScreen } from "./sheets.js";
 
 const REDUCED_MOTION = prefersReducedMotion();
 
@@ -18,100 +28,46 @@ const dev = "dev" in root.dataset;
 
 const state = signal(null);
 const beats = signal([]);
-const offset = signal(0);
+const offset = signal(0); // serverNow - Date.now(), refreshed on every poll
 const tick = signal(0);
 const posting = signal(false);
-// live is the aria-live region only (§6): full sentences for screen readers,
-// never rendered as visible text. errorText is the separate, sighted
-// "something went wrong" line (§7's Network row and every failed action) —
-// splitting them stops a move's whole narration from also reappearing as a
-// permanent status line under the board on every successful action (finding).
 const live = signal("");
 const errorText = signal("");
-const sheet = signal(null); // null | "bank" | "people" | "more" | "tool:plugin:name"
-const pulses = signal({});
-const revealing = signal(-1);
-const finishActiveReveal = signal(null);
 const netError = signal(false);
-const slotInputRef = { current: null };
-const draft = { text: signal(""), about: signal(""), watches: signal(0) };
-// viewedDay: null means "today's live board"; otherwise a past day picked
-// from the run line, read-only (§5, §12 build step 5).
-const viewedDay = signal(null);
-// lapse: null when idle, else {from, to, revealed} while the run line is
-// filling in the days missed while away (§4). awayRange is the {from, to}
-// the "While you were away" sheet reads once the lapse finishes.
-const lapse = signal(null);
-const awayRange = signal(null);
-// isDesktop mirrors game.css's own breakpoint so People and each plugin
-// tool can render as always-visible blocks there instead of behind a
-// sheet (the milestone-A screenshots' desktop parity note).
-const DESKTOP_MQ = "(min-width: 1024px)";
-let desktopMql = null;
-try {
-  desktopMql = window.matchMedia(DESKTOP_MQ);
-} catch (e) {
-  /* no matchMedia (very old browser, or a test DOM) — stay mobile */
-}
-const isDesktop = signal(desktopMql ? desktopMql.matches : false);
-if (desktopMql) {
-  const onMqlChange = (e) => (isDesktop.value = e.matches);
-  if (desktopMql.addEventListener) desktopMql.addEventListener("change", onMqlChange);
-  else if (desktopMql.addListener) desktopMql.addListener(onMqlChange); // older Safari
-}
+const dialog = signal(null); // null | drawer | ownwords | work | sleep | editHome | away | exit | dev
+const nav = signal(["home"]);
+const homeWidgets = signal(DEFAULT_HOME);
+// boardDraft (§7.4): "Add to whiteboard" from a message doesn't save at
+// once — it prefills the whiteboard's own add box with a suggested line
+// (and the message's id, to save as `src`) so the founder's own words are
+// what get kept, not the game's guess.
+const boardDraft = signal(null);
+const dossierPerson = signal(null);
+const arrival = signal(null); // a transient {app, who} message-arrival banner
+const stamp = signal(null); // the beat currently shown in the stamp card
+const stampStep = signal(0);
+const awayInfo = signal(null);
+const searchResults = signal([]);
+const searchPage = signal(null);
+const toolResults = signal({}); // "plugin:name" -> {text, html}
+const exitType = signal("");
+const lastAlarm = signal(""); // §3.5: empty the first time, then the last alarm set
+
+const draft = { mode: signal("act"), aboutLabel: signal(""), about: signal(""), channel: signal(""), minutes: signal(60), text: signal("") };
+const workDraft = { phase: signal(""), mode: signal("build"), minutes: signal(60) };
 
 let since = null;
 let firstLoadDone = false;
-// lapseCheckPending is sticky, not a one-shot argument: page load and
-// regaining visibility are the only two moments §4 calls a lapse check, but
-// if that fetch itself fails, the retry (an ordinary boundary/background
-// poll) must still run the check when it finally lands, or a lapse that
-// happened during the outage is lost for good (finding). Cleared only once
-// a response is actually applied.
 let lapseCheckPending = false;
-let lastPrimaryN = -1;
-let boundaryTimer = null;
-let backgroundTimer = null;
-let lapseTimer = null;
-// Every request that can call applyResponse gets a sequence number when it
-// is sent; a response older than the last one applied is dropped, so a slow
-// GET landing after a POST can't put stale state back on screen (finding).
-let reqSeq = 0;
-let lastAppliedSeq = -1;
-function beginRequest() {
-  return ++reqSeq;
-}
+let sleepStartMin = null;
+let revealTimer = null;
+let pollTimer = null;
+let dismissTimer = null;
+let seenMsgIds = new Set();
+let arrivalQueue = [];
+let arrivalTimer = null;
 
-// ---------- localStorage draft (§3.2), best-effort ----------
-
-const draftKey = `founder-sim:draft:${runId}`;
-function loadDraft() {
-  try {
-    const raw = localStorage.getItem(draftKey);
-    if (!raw) return;
-    const d = JSON.parse(raw);
-    draft.text.value = d.text || "";
-    draft.about.value = d.about || "";
-    draft.watches.value = d.watches || 0;
-  } catch (e) {
-    /* private mode, blocked storage, or nothing saved — start blank */
-  }
-}
-function saveDraft() {
-  try {
-    localStorage.setItem(
-      draftKey,
-      JSON.stringify({ text: draft.text.value, about: draft.about.value, watches: draft.watches.value })
-    );
-  } catch (e) {
-    /* best effort only */
-  }
-}
-loadDraft();
-
-// ---------- last-seen day, for the lapse (§4), best-effort ----------
-// "nothing stored means no lapse": a fresh browser, or storage that never
-// took, just plays normally with no away sheet.
+// ---------- localStorage: last day seen in this browser, best-effort ----------
 
 const seenKey = `founder-sim:seen:${runId}`;
 function loadSeen() {
@@ -122,113 +78,202 @@ function loadSeen() {
     return null;
   }
 }
-function saveSeen(day, next) {
+function saveSeen(day, minute) {
   try {
-    localStorage.setItem(seenKey, JSON.stringify({ day, next }));
+    localStorage.setItem(seenKey, JSON.stringify({ day, minute }));
   } catch (e) {
     /* best effort only */
   }
 }
 
-// startLapse plays the run line's "each missed day's column fills in turn"
-// beat (§4, §6) for the days strictly between what was last seen and today,
-// then opens the "While you were away" sheet over today's board. Reduced
-// motion skips straight to the sheet, as the motion table says.
-function startLapse(fromDay, toDay) {
-  clearTimeout(lapseTimer);
-  const arrivalDays = new Set(beats.value.filter((b) => b.kind === "arrival" || b.kind === "system").map((b) => b.day));
-  const openAway = () => {
-    lapse.value = null;
-    awayRange.value = { from: fromDay + 1, to: toDay };
-    sheet.value = "away";
-    announce(`While you were away. Day ${fromDay + 1} to Day ${toDay}.`);
-  };
-  if (REDUCED_MOTION || toDay - fromDay <= 1) {
-    openAway();
-    return;
-  }
-  let revealed = fromDay;
-  let elapsed = 0;
-  const step = () => {
-    revealed++;
-    lapse.value = { from: fromDay, to: toDay, revealed };
-    if (revealed >= toDay - 1 || elapsed >= 6000) {
-      openAway();
-      return;
-    }
-    const dur = arrivalDays.has(revealed + 1) ? 600 : 120;
-    elapsed += dur;
-    lapseTimer = setTimeout(step, dur);
-  };
-  lapse.value = { from: fromDay, to: toDay, revealed };
-  lapseTimer = setTimeout(step, arrivalDays.has(fromDay + 1) ? 600 : 120);
-}
+// ---------- clock ----------
 
-function skipLapse() {
-  clearTimeout(lapseTimer);
-  const l = lapse.value;
-  if (!l) return;
-  lapse.value = null;
-  awayRange.value = { from: l.from + 1, to: l.to };
-  sheet.value = "away";
-}
-
-// ---------- the ctx object every component reads ----------
-
-function serverNowMs() {
-  tick.value; // subscribe to the 1Hz tick without changing the value
+function nowMs() {
+  tick.value; // subscribe without changing it
   const st = state.value;
-  // Frozen, not ticking, while paused (§4) — otherwise the countdown and
-  // in-game time keep creeping forward off Date.now() even though the
-  // server's clock stopped at the pause point (finding).
   if (st && st.clock.paused) return st.clock.now_ms;
   return Date.now() + offset.value;
 }
 
-function activeWatch() {
-  const st = state.value;
-  const hasActiveMove = !!(st.acting && st.acting.error === "");
-  if (hasActiveMove) return st.acting.watch;
-  return deriveClock(st.clock, serverNowMs()).watch;
-}
-
-// clampedNowMs is serverNowMs, but held at the acting watch's own end while
-// a move is under way: otherwise a move running late (or crossing dawn)
-// keeps advancing the HUD's time-of-day past the watch it's still in,
-// disagreeing with the server, which holds the day until it lands (finding).
-function clampedNowMs() {
-  const st = state.value;
-  const now = serverNowMs();
-  if (st && st.acting && st.acting.error === "") {
-    return Math.min(now, st.acting.ends_at_ms);
-  }
-  return now;
+let busySeen = { sig: null, startMin: null };
+function burnFraction(b, now) {
+  const sig = b.kind + ":" + b.until_min;
+  if (busySeen.sig !== sig) busySeen = { sig, startMin: now };
+  const total = b.until_min - busySeen.startMin;
+  if (total <= 0) return 1;
+  return clamp((now - busySeen.startMin) / total, 0, 1);
 }
 
 function announce(text) {
   live.value = text;
 }
-
-// announceError is for a failed call: heard (aria-live) and seen (the
-// visible .error-line), unlike ordinary narration which is heard only.
 function announceError(text) {
   live.value = text;
   errorText.value = text;
+  setTimeout(() => {
+    if (errorText.value === text) errorText.value = "";
+  }, 4000);
 }
 
-// checkLapse is true only for the fetches where "away" genuinely means
-// away: the first load of a page, and the fetch on regaining visibility
-// (§4's own two triggers for stale state). The boundary/in-flight/30s
-// fetches that carry a session along live never pass it, so an ordinary
-// dawn while the tab sits open and watched never itself looks like a lapse
-// (finding).
-async function refresh() {
-  const seq = beginRequest();
-  try {
-    const res = await getState(runId, since);
-    if (res.ok) {
-      applyResponse(res.data, seq);
+// ---------- applying a server response ----------
+
+function applyResponse(resp) {
+  const prev = state.value;
+  offset.value = resp.clock.now_ms - Date.now();
+
+  const known = new Set(beats.value.map((b) => b.n));
+  const fresh = resp.beats.filter((b) => !known.has(b.n));
+  beats.value = beats.value.concat(fresh).sort((a, b) => a.n - b.n);
+  since = resp.next;
+
+  // §7.5's stamp card: the latest freshly landed move, work session or look.
+  // A move's own beat isn't in this very response — it only lands once the
+  // busy block it opens actually elapses in-game (§3.4) — so this catches it
+  // on whichever later poll or action first sees it, same as any other beat.
+  if (firstLoadDone) {
+    const primary = fresh.filter((b) => b.kind === "move" || b.kind === "work" || b.kind === "look");
+    if (primary.length) showStamp(primary[primary.length - 1]);
+  }
+
+  // §7.5 "While you slept": body.asleep_until clearing is waking up.
+  let lapseTriggered = false;
+  if (prev && prev.body.asleep_until != null && resp.body.asleep_until == null && sleepStartMin != null) {
+    openAwaySheet("While you slept", sleepStartMin, resp.clock.minute, resp.inbox);
+    lapseTriggered = true;
+    sleepStartMin = null;
+  } else if (resp.body.asleep_until != null) {
+    if (sleepStartMin == null) sleepStartMin = resp.clock.minute;
+  } else {
+    sleepStartMin = null;
+  }
+
+  // §4/§7.5 "While you were away": a day jump discovered only on the two
+  // moments state can genuinely be stale — first load and regained
+  // visibility (checkLapse fetches), never an ordinary background poll.
+  if (lapseCheckPending) {
+    const seen = loadSeen();
+    if (seen && resp.day > seen.day) {
+      openAwaySheet("While you were away", seen.minute, resp.clock.minute, resp.inbox);
+      lapseTriggered = true;
+    }
+    lapseCheckPending = false;
+  }
+  saveSeen(resp.day, resp.clock.minute);
+  processArrivals(resp, lapseTriggered);
+
+  if (draft.about.value && !(resp.inbox || []).some((m) => m.id === draft.about.value && m.state !== "answered" && m.state !== "missed" && m.state !== "let_go")) {
+    draft.about.value = "";
+  }
+
+  // §3.4 "the draft comes back": a move that failed (the model didn't
+  // answer) leaves busy.error set and no landed beat — submitOwnWords
+  // already cleared the draft and closed the sheet optimistically when it
+  // posted, so restore the words into the now-empty draft and reopen it,
+  // exactly once, on the edge from ok to failing rather than every later
+  // poll while it stays that way.
+  const wasFailing = !!(prev && prev.busy && prev.busy.error);
+  const nowFailing = !!(resp.busy && resp.busy.error);
+  if (nowFailing && !wasFailing) {
+    if (!draft.text.value) draft.text.value = resp.busy.text || "";
+    dialog.value = "ownwords";
+    announceError(`The narrator didn't answer (${resp.busy.error}). Nothing happened.`);
+  }
+
+  if (resp.home) homeWidgets.value = resp.home;
+
+  state.value = resp;
+  netError.value = false;
+  firstLoadDone = true;
+  scheduleNext();
+}
+
+function openAwaySheet(title, fromMin, toMin, inbox) {
+  const items = (inbox || [])
+    .filter((m) => m.at > (fromMin || 0) && m.at <= toMin)
+    .sort((a, b) => a.at - b.at)
+    .map((m) => ({ at: m.at, who: m.from || m.sender, app: appLabelOf(m.channel) }));
+  awayInfo.value = { title, items };
+  dialog.value = "away";
+  announce(title);
+}
+const CHANNEL_LABEL = { whatsapp: "WhatsApp", email: "Mail", linkedin: "LinkedIn", instagram: "Instagram", x: "X", sms: "Messages", call: "Phone", walkin: "Phone", reminder: "Calendar", paper: "Documents" };
+function appLabelOf(ch) {
+  return CHANNEL_LABEL[ch] || ch;
+}
+// A channel arrives as its own id (paper, reminder), but the app that shows
+// it uses the drawer tile's own id (docs, calendar) — apps.js's tile ids and
+// engine channels agree everywhere else (whatsapp, email, call, walk-in via
+// the "phone" alias…), so only these two need a table.
+const CHANNEL_APP_ID = { paper: "docs", reminder: "calendar" };
+function appIdOf(ch) {
+  return CHANNEL_APP_ID[ch] || ch;
+}
+
+// processArrivals is §7.5's short "{App} · {sender}" banner for a message
+// that just arrived. A ringing call/walk-in gets the interactive RingBanner
+// instead, and a batch already summarised by "While you were away/slept"
+// doesn't also flood the screen with one of these per message.
+function processArrivals(resp, skip) {
+  const inbox = resp.inbox || [];
+  const isFresh = firstLoadDone;
+  const freshMsgs = isFresh ? inbox.filter((m) => !seenMsgIds.has(m.id)) : [];
+  for (const m of inbox) seenMsgIds.add(m.id);
+  if (!isFresh || skip) return;
+  for (const m of freshMsgs) {
+    if ((m.channel === "call" || m.channel === "walkin") && m.state === "unread") continue;
+    arrivalQueue.push({ app: appLabelOf(m.channel), who: m.from || m.sender, channel: m.channel });
+  }
+  pumpArrivalQueue();
+}
+function pumpArrivalQueue() {
+  if (arrival.value || arrivalQueue.length === 0) return;
+  const next = arrivalQueue.shift();
+  arrival.value = next;
+  announce(`${next.app}: ${next.who}`);
+  clearTimeout(arrivalTimer);
+  arrivalTimer = setTimeout(dismissArrival, 3500);
+}
+function dismissArrival() {
+  clearTimeout(arrivalTimer);
+  arrival.value = null;
+  pumpArrivalQueue();
+}
+
+// stamp reveal at reading pace (§7.5): sentence by sentence, then the
+// outcome, then an auto-dismiss a few seconds later. Reduced motion, and a
+// backgrounded tab (nobody watching a reveal happen, and Chrome throttles
+// its timers there anyway), jump straight to the full text.
+function showStamp(beat) {
+  clearTimeout(revealTimer);
+  clearTimeout(dismissTimer);
+  stamp.value = beat;
+  const total = sentences(beat.setup).length + (beat.outcome ? 1 : 0);
+  if (REDUCED_MOTION || document.hidden || total === 0) {
+    stampStep.value = total;
+    dismissTimer = setTimeout(() => (stamp.value === beat ? (stamp.value = null) : null), 5000);
+    return;
+  }
+  stampStep.value = 0;
+  const sents = sentences(beat.setup);
+  const step = (i) => {
+    stampStep.value = i + 1;
+    if (i + 1 < total) {
+      const delay = i < sents.length ? sentenceDelayMs(sents[i]) : 1200;
+      revealTimer = setTimeout(() => step(i + 1), delay);
     } else {
+      dismissTimer = setTimeout(() => (stamp.value === beat ? (stamp.value = null) : null), 5000);
+    }
+  };
+  revealTimer = setTimeout(() => step(0), 350);
+}
+
+// ---------- fetch + polling (presence needs a poll well under 60s, §3.1) ----------
+
+async function refresh() {
+  try {
+    const res = await api.getState(runId, since);
+    if (res.ok) applyResponse(res.data);
+    else {
       netError.value = true;
       scheduleNext();
     }
@@ -239,140 +284,240 @@ async function refresh() {
 }
 
 function scheduleNext() {
-  clearTimeout(boundaryTimer);
+  clearTimeout(pollTimer);
   if (document.hidden) return;
-  const st = state.value;
-  const hasActiveMove = st && st.acting && st.acting.error === "";
-  let delay = 30000;
-  if (hasActiveMove) {
-    delay = 2000;
-  } else if (st && st.clock.paused) {
-    delay = 30000; // frozen clock: nothing to count down to until resumed
-  } else if (st) {
-    const c = deriveClock(st.clock, serverNowMs());
-    delay = Math.min(35000, Math.max(200, c.countdownMs + 250));
-  }
-  boundaryTimer = setTimeout(refresh, delay);
+  pollTimer = setTimeout(refresh, 4000);
 }
 
-function applyResponse(resp, seq) {
-  // Drop a response older than the last one already applied (e.g. a slow
-  // poll that resolves after a POST's response), so state never jumps
-  // backward on screen (finding).
-  if (seq != null) {
-    if (seq < lastAppliedSeq) return;
-    lastAppliedSeq = seq;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    clearTimeout(pollTimer);
+  } else {
+    lapseCheckPending = true;
+    refresh();
   }
-  const prev = state.value;
-  offset.value = resp.clock.now_ms - Date.now();
+});
 
-  const known = new Set(beats.value.map((b) => b.n));
-  const fresh = resp.beats.filter((b) => !known.has(b.n));
-  beats.value = beats.value.concat(fresh).sort((a, b) => a.n - b.n);
-  since = resp.next;
+// ---------- generic action runner ----------
 
-  // §4 "Away and return": a lapse is a day the player was never present to
-  // watch play out live, which only the two checkLapse fetches (first load,
-  // regained visibility) can discover.
-  let lapseStarted = false;
-  if (lapseCheckPending) {
-    const seen = loadSeen();
-    if (seen && resp.day > seen.day) {
-      startLapse(seen.day, resp.day);
-      lapseStarted = true;
+async function run(promise, { closeOnSuccess } = {}) {
+  posting.value = true;
+  try {
+    const res = await promise;
+    if (res.ok) {
+      applyResponse(res.data);
+      if (closeOnSuccess) dialog.value = null;
+      return res;
     }
-    lapseCheckPending = false;
+    announceError(friendlyError(res.error, res.status));
+    return res;
+  } catch (e) {
+    announceError("Can't reach the server. Retrying.");
+    return { ok: false };
+  } finally {
+    posting.value = false;
   }
-  saveSeen(resp.day, resp.next);
-
-  // Screen-reader announcements (§6): dawn first, then each arrival, then
-  // each landed move or look, collected into one string and spoken once per
-  // response — the single-slot aria-live region only ever holds the last of
-  // several separate announce() calls, so a screen-reader user would
-  // otherwise miss everything but the final one (finding). History a first
-  // load brings in is never announced as if it just happened, and a lapse
-  // that just opened "While you were away" is left to speak for itself
-  // rather than being talked over by the same beats restated as if fresh.
-  if (firstLoadDone && !lapseStarted) {
-    const parts = [];
-    if (prev && prev.day !== resp.day && resp.status === "active") {
-      parts.push(`Day ${resp.day}. ${WATCH_NAMES[0]}.`);
-    }
-    for (const b of fresh) {
-      if (b.kind === "arrival" || b.kind === "system") {
-        parts.push(`${WATCH_NAMES[b.watch]}: ${b.setup}`);
-      } else if (b.kind === "move" || b.kind === "look") {
-        parts.push(
-          [WATCH_NAMES[b.watch], b.headline, b.setup, b.rolled ? b.outcome : "", (b.changes || []).join(", ")]
-            .filter(Boolean)
-            .join(". ")
-        );
-      }
-    }
-    if (parts.length) announce(parts.join(" "));
-  }
-
-  // A move that failed turns the slot back up with the words in it (§3.6),
-  // but only restore into an empty draft so we never clobber new typing.
-  const wasFailing = prev && prev.acting && prev.acting.error;
-  const nowFailing = resp.acting && resp.acting.error;
-  if (nowFailing && !wasFailing && !draft.text.value) {
-    draft.text.value = resp.acting.text || "";
-    draft.about.value = resp.acting.about || "";
-  }
-
-  // A paper picked in "About" that has since closed (taken up, let go, or
-  // dealt with by another move) can no longer be sent; clear it rather than
-  // let every later Go fail with an invisible 400 (finding).
-  if (draft.about.value && !(resp.came_up || []).some((p) => p.id === draft.about.value)) {
-    draft.about.value = "";
-  }
-
-  // Sentence-by-sentence reveal is only for what just landed, never for the
-  // history a first load brings in.
-  const newPrimary = fresh.filter((b) => b.kind === "move" || b.kind === "look");
-  if (!firstLoadDone) {
-    firstLoadDone = true;
-    lastPrimaryN = newPrimary.reduce((m, b) => Math.max(m, b.n), -1);
-  } else if (newPrimary.length) {
-    lastPrimaryN = Math.max(...newPrimary.map((b) => b.n));
-    revealing.value = lastPrimaryN;
-  }
-
-  // HUD values pulse once when they change (§6).
-  if (prev) {
-    const changed = {};
-    if (prev.money !== resp.money) changed.money = true;
-    if (prev.day !== resp.day) changed.day = true;
-    const pm = resp.metrics || {};
-    const ppm = prev.metrics || {};
-    for (const k of Object.keys(pm)) if (pm[k] !== ppm[k]) changed[k] = true;
-    if (Object.keys(changed).length) {
-      pulses.value = { ...pulses.value, ...changed };
-      setTimeout(() => {
-        const next = { ...pulses.value };
-        for (const k of Object.keys(changed)) delete next[k];
-        pulses.value = next;
-      }, 400);
-    }
-  }
-
-  state.value = resp;
-  netError.value = false;
-  errorText.value = "";
-  scheduleNext();
 }
 
-async function togglePause() {
-  if (!state.value) return;
+// friendlyError keeps rule 1 (no judging words, no advice) even for a
+// refusal: it names what happened, never what to do about it.
+function friendlyError(msg, status) {
+  switch (msg) {
+    case "busy":
+      return "Busy right now.";
+    case "thinking":
+      return "Still thinking about the last one.";
+    case "asleep":
+      return "Asleep right now.";
+    case "paused":
+      return "Paused.";
+    case "ended":
+      return "The run has ended.";
+    default:
+      return status === 404 ? "That's gone." : "Nothing happened.";
+  }
+}
+
+// ---------- navigation ----------
+
+function go(screen) {
+  nav.value = [...nav.value, screen];
+}
+function back() {
+  if (nav.value.length > 1) nav.value = nav.value.slice(0, -1);
+}
+function closeDialog() {
+  dialog.value = null;
+}
+
+// ---------- ctx methods used by the screens ----------
+
+function togglePause() {
   const willPause = !state.value.clock.paused;
-  const route = willPause ? "pause" : "resume";
-  const seq = beginRequest();
-  const res = await postJSON(`/api/run/${runId}/${route}`, {});
-  if (res.ok) {
-    applyResponse(res.data, seq);
-    announce(willPause ? "Paused." : "Resumed.");
-  } else announceError(res.error || "Could not do that.");
+  run(willPause ? api.pause(runId) : api.resume(runId));
+  announce(willPause ? "Paused." : "Resumed.");
+}
+
+function answer(id, choice) {
+  run(api.answer(runId, id, choice)).then(() => {
+    // a banner or a thread card closes on its own answer (§4.4)
+    if (nav.value[nav.value.length - 1] === "thread:" + id) back();
+  });
+}
+
+function openOwnWords(label, { about, channel } = {}) {
+  draft.mode.value = "act";
+  draft.aboutLabel.value = label;
+  draft.about.value = about || "";
+  draft.channel.value = channel || "";
+  draft.minutes.value = 60;
+  draft.text.value = "";
+  dialog.value = "ownwords";
+}
+function openReply(msg) {
+  draft.mode.value = "reply";
+  draft.aboutLabel.value = `Replying to ${msg.from || msg.sender}`;
+  draft.about.value = msg.id;
+  draft.text.value = "";
+  dialog.value = "ownwords";
+}
+// submitOwnWords reads the draft signal, not a plain argument. The HTTP call
+// itself only ever reports the move was accepted (202) — whether the model
+// actually answered lands later, asynchronously (§3.4) — so this closes the
+// sheet optimistically; if that later turns out to be a failed move,
+// applyResponse's own busy.error edge detection reopens it with the words
+// restored (§3.4 "the draft comes back").
+async function submitOwnWords() {
+  const text = draft.text.value.trim();
+  if (!text) return;
+  // Reply… goes through the same /act route as a fresh move, with `about`
+  // set to the message id — the backend has no separate /reply route yet
+  // (§13 deviation: a nested-interrupt busy model is bigger than a route
+  // split, deferred past milestone 3).
+  const res = await run(api.act(runId, { text, about: draft.about.value, channel: draft.channel.value, minutes: draft.minutes.value }));
+  if (!res.ok) return; // stays open with the draft, as it already was
+  draft.text.value = "";
+  dialog.value = null;
+}
+
+function checkApp(channel, opts = {}) {
+  api.openApp(runId, channel, !!opts.more).then((res) => {
+    if (res.ok) applyResponse(res.data);
+    else if (res.error && res.error !== "unknown channel") announceError(friendlyError(res.error, res.status));
+  });
+}
+
+// openChannelOf maps a drawer tile's (or an arrival's) app id to the one
+// engine channel opening it charges for — Bank has its own explicit Look
+// button (§7.3, not an automatic charge on entry) and Search and a plugin's
+// own tool carry no channel at all.
+const OPEN_CHANNEL = { docs: "paper", calendar: "reminder" };
+function openChannelOf(appId) {
+  if (appId === "bank" || appId === "search" || appId.startsWith("tool:")) return null;
+  return OPEN_CHANNEL[appId] || appId;
+}
+// openApp is entering an app — from the drawer tile or an arrival banner
+// tap — the one place that pays its check (§7.3): a list or thread screen's
+// own mount effect used to pay it again on every Back and remount, which
+// this replaces (finding).
+function openApp(appId) {
+  const ch = openChannelOf(appId);
+  if (ch) checkApp(ch);
+  go("app:" + appId);
+}
+
+// addToBoard puts a suggested line — {sender} · {subject} — into the
+// whiteboard's own add box rather than saving it at once (§7.4): the
+// founder keeps or changes it, and it's their tap on Add that writes it,
+// carrying the message's id along as `src`.
+function addToBoard(msg) {
+  const who = msg.from || msg.sender || "";
+  let line = who;
+  if (msg.subject) line += (line ? " · " : "") + msg.subject;
+  boardDraft.value = { text: line, src: msg.id };
+  nav.value = ["home"];
+}
+function boardOp(op, id, text, src) {
+  run(api.board(runId, { op, id: id || "", text: text || "", src: src || "" }));
+}
+
+function letGo(id) {
+  run(api.answer(runId, id, "let_go"));
+}
+function unplan(id) {
+  run(api.unplan(runId, id));
+}
+function coffee() {
+  run(api.coffee(runId));
+}
+function wake() {
+  run(api.wake(runId));
+}
+// submitSleep only ever has a wall-clock time from the native <input
+// type="time">, never an absolute in-game minute — T keeps moving while the
+// sheet is open, and a minute-of-day sent as `until_min` directly is only
+// ever right on day 0 (finding). The server resolves `wake_at` against its
+// own, current clock (game.SleepUntilClock), the same way the classic view's
+// sleep form always has.
+function submitSleep(clockValue) {
+  lastAlarm.value = clockValue;
+  run(api.sleep(runId, { wake_at: clockValue }), { closeOnSuccess: true });
+}
+// ponytail: no "At" (planned block) here — POST /work has no at_min yet
+// (§13 milestone 4); add the picker back once that lands, so it never
+// promises a future start it can't keep.
+function submitWork() {
+  const w = workDraft;
+  const body = { minutes: w.minutes.value };
+  if (w.phase.value) body.phase = w.phase.value;
+  body.mode = w.mode.value;
+  run(api.work(runId, body), { closeOnSuccess: true });
+}
+
+function runSearch(q) {
+  if (!q || !q.trim()) return;
+  searchPage.value = null;
+  run(api.search(runId, q.trim())).then((res) => {
+    if (res.ok) searchResults.value = res.data.results || [];
+  });
+}
+function readMore(id) {
+  run(api.read(runId, id)).then((res) => {
+    if (res.ok) searchPage.value = res.data.page || null;
+  });
+}
+function contactLead(id) {
+  run(api.contact(runId, id));
+}
+function runTool(plugin, name, input) {
+  api.tool(runId, plugin, name, input).then((res) => {
+    if (res.ok) toolResults.value = { ...toolResults.value, [plugin + ":" + name]: res.data };
+  });
+}
+
+// §13's home route pins/unpins money itself when "money" enters or leaves
+// the list, so this only ever has to save the list.
+function saveHome(widgets) {
+  homeWidgets.value = widgets;
+  api.home(runId, widgets).then((res) => res.ok && applyResponse(res.data));
+}
+function addWidget(id) {
+  saveHome([...homeWidgets.value, id]);
+}
+function removeWidget(id) {
+  saveHome(homeWidgets.value.filter((w) => w !== id));
+}
+function moveWidget(id, dir) {
+  const arr = [...homeWidgets.value];
+  const i = arr.indexOf(id);
+  const j = i + dir;
+  if (j < 0 || j >= arr.length) return;
+  [arr[i], arr[j]] = [arr[j], arr[i]];
+  saveHome(arr);
+}
+
+function submitExit(note) {
+  run(api.exitRun(runId, exitType.value, note));
 }
 
 const ctx = {
@@ -382,179 +527,129 @@ const ctx = {
   beats,
   posting,
   live,
-  sheet,
-  pulses,
-  revealing,
-  finishActiveReveal,
-  slotInputRef,
+  errorText,
+  dialog,
+  nav,
+  homeWidgets,
+  boardDraft,
+  dossierPerson,
+  arrival,
+  stamp,
+  stampStep,
+  awayInfo,
+  searchResults,
+  searchPage,
+  toolResults,
+  exitType,
+  lastAlarm,
   draft,
-  viewedDay,
-  lapse,
-  awayRange,
-  isDesktop,
-  serverNowMs,
-  // The HUD's time-of-day uses the clamped now, so it stops advancing at the
-  // end of the watch a move is under way in rather than creeping into a day
-  // the server still hasn't turned over (finding).
-  deriveNow: () => deriveClock(state.value.clock, clampedNowMs()),
-  // Each watch row asks for its own time left, not the real current watch's
-  // (finding): a covered or under-way row's fuse already saturates at 1 once
-  // real time passes it (fuseForWatch), so its countdown must saturate at 0
-  // the same way, instead of showing whatever watch the wall clock is in now.
-  countdownFor: (w) => {
-    const st = state.value;
-    const f = fuseForWatch(st.clock, serverNowMs(), w);
-    return (1 - f) * st.clock.time_scale_ms / 4;
-  },
-  activeWatch,
+  workDraft,
+  tick,
+  nowMs,
+  burnFraction,
   announce,
   announceError,
-  applyResponse,
-  beginRequest,
-  saveDraft,
-  setNetError: (v) => (netError.value = v),
+  go,
+  back,
+  closeDialog,
+  dismissArrival,
   togglePause,
-  openBank: () => (sheet.value = "bank"),
-  openSheet: (name) => (sheet.value = name),
-  closeSheet: () => (sheet.value = null),
-  finishReveal: (n) => {
-    if (revealing.value === n) revealing.value = -1;
-  },
-  refresh,
+  answer,
+  openOwnWords,
+  openReply,
+  submitOwnWords,
+  checkApp,
+  openApp,
+  appIdOf,
+  addToBoard,
+  boardOp,
+  letGo,
+  unplan,
+  coffee,
+  wake,
+  submitSleep,
+  submitWork,
+  runSearch,
+  readMore,
+  contactLead,
+  runTool,
+  addWidget,
+  removeWidget,
+  moveWidget,
+  submitExit,
 };
 
-// ---------- app ----------
+// ---------- night tint (§7: "light + night tint that follows the in-game hour") ----------
+
+function updateNightTint() {
+  const st = state.value;
+  if (!st) return;
+  const hour = minuteOfDay(estimateMinute(st, nowMs())) / 60;
+  // Set on the root, not #phone: #phone doesn't exist in the DOM yet during
+  // the very first render that creates it, and a custom property set on
+  // :root is inherited down to #phone's background rule just the same.
+  document.documentElement.style.setProperty("--night-alpha", String(nightAlpha(hour)));
+}
+
+// ---------- the app shell ----------
 
 function App() {
   const st = state.value;
   if (!st) {
-    return html`<p class="loading">${netError.value ? "Can't reach the server. Retrying." : "Loading…"}</p>`;
+    return html`<div id="phone"><p class="loading">${netError.value ? "Can't reach the server. Retrying." : "Loading…"}</p></div>`;
   }
+  updateNightTint();
   if (st.status !== "active") {
-    return html`<${EndScreen} ctx=${ctx} />`;
+    return html`<div id="phone"><${EndScreen} ctx=${ctx} /></div>`;
   }
-  // Source order matters at >=1024px: .side (game.css) is one flex-column
-  // grid child, so this order is the visual "Came up · People · {tool}"
-  // stacking, not just markup (§2's desktop anatomy).
-  return html`<div class="app">
-    <${Hud} ctx=${ctx} />
-    <${Board} ctx=${ctx} />
-    <div class="side">
-      <${Pile} ctx=${ctx} />
-      <${PeopleSheet} ctx=${ctx} />
-      ${isDesktop.value ? html`<${ToolBlocks} ctx=${ctx} />` : html`<${ToolSheet} ctx=${ctx} />`}
-      <${SheetBar} ctx=${ctx} />
+  if (st.clock.paused) {
+    return html`<div id="phone">
+      <${TopBar} ctx=${ctx} />
+      <${PauseScreen} ctx=${ctx} />
+    </div>`;
+  }
+  const screen = nav.value[nav.value.length - 1];
+  return html`<div id="phone">
+    <${TopBar} ctx=${ctx} />
+    <${Banners} ctx=${ctx} />
+    <div id="content">
+      ${screen === "home"
+        ? html`<${Home} ctx=${ctx} />`
+        : screen === "people"
+        ? html`<${PeopleScreen} ctx=${ctx} />`
+        : screen === "storyline"
+        ? html`<${StorylineScreen} ctx=${ctx} />`
+        : html`<${AppScreen} ctx=${ctx} screen=${screen} />`}
     </div>
-    <${BankSheet} ctx=${ctx} />
-    <${MoreSheet} ctx=${ctx} />
+    <${StampCard} ctx=${ctx} />
+    <${Dock} ctx=${ctx} />
+    <${Drawer} ctx=${ctx} />
+    <${OwnWordsSheet} ctx=${ctx} />
+    <${WorkSheet} ctx=${ctx} />
+    <${SleepSheet} ctx=${ctx} />
+    <${EditHomeDialog} ctx=${ctx} />
     <${AwaySheet} ctx=${ctx} />
-    ${netError.value ? html`<p class="net-error">Can't reach the server. Retrying.</p>` : null}
-    ${errorText.value ? html`<p class="error-line">${errorText.value}</p>` : null}
+    <${ExitSheet} ctx=${ctx} />
+    ${ctx.dev ? html`<${DevPanel} ctx=${ctx} />` : null}
+    ${netError.value ? html`<p class="net-error" style=${{ position: "absolute", top: 4, left: 4 }}>Can't reach the server. Retrying.</p>` : null}
+    <${ErrorLine} ctx=${ctx} />
     <${Live} ctx=${ctx} />
   </div>`;
 }
 
-render(html`<${App} />`, root);
+// The container still holds game.html's static "Loading…" paragraph;
+// Preact's first render doesn't clear pre-existing non-Preact markup on its
+// own, so without this it sits in the DOM forever alongside #app-outer.
+root.textContent = "";
+render(html`<div id="app-outer"><${App} /></div>`, root);
 
 // ---------- the 1Hz clock tick, paused/hidden aware ----------
 
-let tickTimer = null;
-function startTick() {
-  if (tickTimer) return;
-  tickTimer = setInterval(() => {
-    if (!state.value || !state.value.clock.paused) tick.value++;
-  }, 1000);
-}
-function stopTick() {
-  clearInterval(tickTimer);
-  tickTimer = null;
-}
-startTick();
+setInterval(() => {
+  if (!document.hidden && state.value && !state.value.clock.paused) tick.value++;
+}, 1000);
 
-// ---------- fetch schedule (§4): boundary timer + 30s baseline + visibility ----------
+// ---------- boot ----------
 
-function startBackground() {
-  clearInterval(backgroundTimer);
-  backgroundTimer = setInterval(refresh, 30000);
-}
-function stopBackground() {
-  clearInterval(backgroundTimer);
-  backgroundTimer = null;
-}
-
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) {
-    stopBackground();
-    clearTimeout(boundaryTimer);
-  } else {
-    lapseCheckPending = true; // regaining visibility is one of the two lapse checks (§4)
-    refresh();
-    startBackground();
-  }
-});
-
-if (!document.hidden) startBackground();
-lapseCheckPending = true; // page load is the other lapse check (§4)
+lapseCheckPending = true; // page load is one of the two "away" checks (§4)
 refresh();
-
-// ---------- keyboard map (§6) ----------
-
-function isTyping(el) {
-  return el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.tagName === "SELECT");
-}
-
-// stepDay moves the viewed day by delta, clamped to [0, today]; landing back
-// on today clears viewedDay rather than leaving it pinned at the same number
-// so the board resumes following the live day (§5, §6: "t" or "Today").
-function stepDay(delta) {
-  const st = state.value;
-  if (!st) return;
-  const from = viewedDay.value == null ? st.day : viewedDay.value;
-  const next = Math.min(st.day, Math.max(0, from + delta));
-  viewedDay.value = next === st.day ? null : next;
-}
-
-window.addEventListener("keydown", (e) => {
-  // "any key skips it" (§3.4, §6) — the lapse animation takes over the run
-  // line, so skipping it comes before every other key handling, typing or not.
-  if (lapse.value) {
-    e.preventDefault();
-    skipLapse();
-    return;
-  }
-  // A modifier held down means a browser/OS shortcut (Ctrl/Cmd+P to print,
-  // Cmd+[ / Cmd+] for back/forward on macOS, ...), not a game key, so this
-  // map must get out of its way rather than also firing (finding).
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  const typing = isTyping(document.activeElement);
-  if (e.key === "Escape") {
-    if (isTyping(document.activeElement)) document.activeElement.blur();
-    return;
-  }
-  if (typing) return;
-  if (e.key === "/") {
-    e.preventDefault();
-    // A past day may have no Slot mounted at all; return to today first, or
-    // there is nothing to focus (finding).
-    viewedDay.value = null;
-    requestAnimationFrame(() => slotInputRef.current && slotInputRef.current.focus());
-  } else if (e.key === "p") {
-    togglePause();
-  } else if (e.key === "b") {
-    ctx.openBank();
-  } else if (e.key === "[") {
-    stepDay(-1);
-  } else if (e.key === "]") {
-    stepDay(1);
-  } else if (e.key === "t") {
-    viewedDay.value = null;
-  } else if (e.key === " ") {
-    // Only intercept Space to finish a reveal; otherwise let it activate
-    // whatever's focused (a button, a sheet's Close, a run-line day) as the
-    // browser normally would (finding).
-    if (finishActiveReveal.value && !(document.activeElement && document.activeElement.closest("button,a,summary"))) {
-      e.preventDefault();
-      finishActiveReveal.value();
-    }
-  }
-});

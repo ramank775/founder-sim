@@ -411,7 +411,16 @@ func (r *Run) applyMove(res *Result, p Proposal) int64 {
 	if start <= 0 {
 		start = r.CurrentMin
 	}
-	until := start + minutes
+	// The provisional Busy the game layer recorded while the model was still
+	// thinking (Act) may already have been pushed back by whatever the
+	// player did meanwhile — Accept a call, a coffee, opening an app (§3.4
+	// allows all of these mid-move). That time was genuinely spent; landing
+	// the real move must not overwrite it away for free (finding).
+	var pushed int64
+	if r.Busy != nil {
+		pushed = r.Busy.UntilMin - r.Busy.StartMin
+	}
+	until := start + minutes + pushed
 	if until < r.CurrentMin {
 		until = r.CurrentMin
 	}

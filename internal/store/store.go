@@ -43,8 +43,18 @@ type RunRecord struct {
 	// state, kept beside plugin state and outside engine.Run, which never
 	// reads it. At most 50 items of 140 characters (internal/game enforces
 	// both).
-	Board     []BoardItem `json:"board,omitempty"`
-	UpdatedAt time.Time   `json:"updated_at"`
+	Board []BoardItem `json:"board,omitempty"`
+	// Home is the player's chosen home-screen widget order (docs/GAME_SCREEN.md
+	// §7.2): ids like "today", "whiteboard", "money". Kept beside plugin state
+	// and outside engine.Run, the same as Board — the one exception is the
+	// money pin, which stays engine.Run.World.PinnedMetrics, not duplicated
+	// here; "money" appearing in this list is just its position on the page.
+	// No `omitempty`: nil ("never touched the picker") and a non-nil empty
+	// slice ("emptied it on purpose") must round-trip as different things, or
+	// a player who removes every widget would find the defaults back the
+	// next time the run loads (game.HomeOf tells them apart).
+	Home      []string  `json:"home"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // BoardItem is one line the player wrote on the whiteboard. Src, when set, is

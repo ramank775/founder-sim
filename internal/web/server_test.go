@@ -242,7 +242,9 @@ func TestClassicHUDTopBarPauseAndPoll(t *testing.T) {
 	runURL := resp.Request.URL.String()
 	resp.Body.Close()
 
-	code, body := get(t, c, runURL)
+	// The classic view moved to its own /classic path (milestone 3: GET
+	// /run/{id} itself now serves the new screen).
+	code, body := get(t, c, runURL+"/classic")
 	if code != 200 {
 		t.Fatalf("run page: %d", code)
 	}

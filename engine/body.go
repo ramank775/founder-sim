@@ -57,6 +57,13 @@ type Busy struct {
 var (
 	ErrBusy   = errors.New("busy")
 	ErrAsleep = errors.New("asleep")
+	// ErrAlreadyClosed is a message (an ask, a paper) that answering,
+	// letting go or settling refuses because it is already answered,
+	// missed or let go. A sentinel, not a plain fmt.Errorf, so the game
+	// layer can map it to 409 rather than the generic 400 a stale tap
+	// (a ring that just ended, say) shouldn't read as a bad request
+	// (finding).
+	ErrAlreadyClosed = errors.New("already closed")
 )
 
 // minuteOfDay is the standard, midnight-based minute of day (0..1439) for T,

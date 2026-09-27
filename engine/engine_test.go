@@ -324,6 +324,40 @@ func TestDawnResetsCupsAndStress(t *testing.T) {
 	}
 }
 
+// TestChapterMarksGrowOnlyOnAChange is the Storyline widget's chapter-mark
+// history (docs/GAME_SCREEN.md §7.2): NewRun seeds one ideation mark, dawn
+// appends a new one only the first day Chapter() actually changed, and never
+// again while it holds.
+func TestChapterMarksGrowOnlyOnAChange(t *testing.T) {
+	r := newTestRun()
+	r.TimeScaleMs = 1440 * 100
+	if len(r.Chapters) != 1 || r.Chapters[0] != (ChapterMark{Day: 0, Name: "ideation"}) {
+		t.Fatalf("a fresh run should start with one ideation mark, got %+v", r.Chapters)
+	}
+
+	r.CatchUp(r.StartedAt+3*1440*100, 0) // three ordinary dawns, nothing changed
+	if len(r.Chapters) != 1 {
+		t.Fatalf("no chapter change should add no marks, got %+v", r.Chapters)
+	}
+
+	r.World.Build.Phase = 1
+	r.CatchUp(r.StartedAt+4*1440*100, 0)
+	if len(r.Chapters) != 2 || r.Chapters[1].Name != "building" || r.Chapters[1].Day != r.CurrentDay {
+		t.Fatalf("expected a building mark on day %d, got %+v", r.CurrentDay, r.Chapters)
+	}
+
+	r.CatchUp(r.StartedAt+5*1440*100, 0) // still building: no further mark
+	if len(r.Chapters) != 2 {
+		t.Fatalf("still building should add no further mark, got %+v", r.Chapters)
+	}
+
+	r.World.Users = 1
+	r.CatchUp(r.StartedAt+6*1440*100, 0)
+	if len(r.Chapters) != 3 || r.Chapters[2].Name != "zero_to_one" {
+		t.Fatalf("expected a zero_to_one mark, got %+v", r.Chapters)
+	}
+}
+
 // ---------- pause and resume ----------
 
 func TestPauseFreezesTheClock(t *testing.T) {
@@ -832,6 +866,31 @@ func TestMoveAppliedBeforeUntilMinAndWorldKeepsTicking(t *testing.T) {
 	}
 	if r.Busy == nil {
 		t.Fatal("the move should still be in progress 60 of its 120 minutes in")
+	}
+}
+
+// TestApplyMoveKeepsProvisionalBusyPushedWhileThinking guards a finding: the
+// game layer records a provisional Busy at BeginMove and pushes it back
+// (pushBusy) for whatever the player does while the model still thinks
+// (Accept a call, a coffee...); landing the real move must add that pushed
+// time to the new Busy rather than silently discard it.
+func TestApplyMoveKeepsProvisionalBusyPushedWhileThinking(t *testing.T) {
+	r := newTestRun()
+	r.Job.Status = "resigned"
+	start := r.CurrentMin
+	ms := r.BeginMove(start, 0)
+	// The game layer's provisional Busy, then 45 minutes pushed onto it by
+	// something the player did mid-think (a coffee, answering a call).
+	r.Busy = &Busy{Kind: "move", StartMin: start, UntilMin: start}
+	r.pushBusy(45)
+
+	res := r.Apply(Proposal{Minutes: 15, M: ms.M, S: ms.S, GiveMin: ms.GiveMin, StartMin: ms.StartMin}, Source{Kind: "llm"})
+	if res.Minutes != 15 {
+		t.Fatalf("expected a 15-minute move, got %d", res.Minutes)
+	}
+	want := start + 15 + 45
+	if r.Busy == nil || r.Busy.UntilMin != want {
+		t.Fatalf("UntilMin = %v, want %d (the move's own 15 plus the 45 already pushed)", r.Busy, want)
 	}
 }
 

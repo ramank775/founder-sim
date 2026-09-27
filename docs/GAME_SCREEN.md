@@ -283,7 +283,7 @@ The screen is the founder's phone, in four parts: a top bar that never leaves, a
 - At 360 px it takes two rows: the face, bar, time and Pause, then the state line. On desktop it is one row.
 
 ### 7.2 Home: widgets the player chooses
-**Home** is what sits under the top bar when no app is open: a column of widgets, or two columns on desktop. A widget shows only what the founder already knows. Tapping one opens its full view as a screen, the way an app opens, and `Back` returns home.
+**Home** is what sits under the top bar when no app is open: a column of widgets. A widget shows only what the founder already knows. Tapping one opens its full view as a screen, the way an app opens, and `Back` returns home. Desktop keeps the same centred phone as mobile, not a wider two-column layout (decided, Raman, 2026-09-27: see DECISIONS.md).
 
 | Widget | Shows | Tap opens |
 |---|---|---|
@@ -406,21 +406,7 @@ A banner, at 8:00 pm, over whatever is open:
 │ │ Accept · about 45 min    Decline    Reply…  │ │
 │ └─────────────────────────────────────────────┘ │
 ```
-Desktop: home on the left and the open app on the right. Banners and the stamp card drop over the right pane.
-```
-│ (◔) ▬▬▬▬▬▭▭▭╎ busy until 11:10 pm ━╸──── · 1 cup today         Day 12 · Thu · 9:10 pm   Pause │
-├───────────────────────────────────────────┬────────────────────────────────────────────────┤
-│ Today                                     │ ‹ WhatsApp                                     │
-│ 07 █ "sketch the checkout…" ▣ Three…      │ (A) Amma · call me when free                   │
-│ 20 █ dinner with Papa                     │ (F) Flatmate · Electricity share   ◔ Sat       │
-│ 21 ━━ now ━ ▓▓ Test Sign-in · 2 h ▓▓      │ (C) College gang · …                           │
-│ Fri 7 pm ◇ Demo at Pixelcraft             │────────────────────────────────────────────────│
-│ Whiteboard           │ Phases             │ Flatmate · Thu 11:40 am                        │
-│ ☐ Invoice #3: pay…   │ Sign-in says 100%  │ Electricity share ₹1,800 by Sat?               │
-│ ☐ call Amma          │ Orders about 20 h  │ [Accept · about 2 min]  [Decline]  [Reply…]    │
-│ Edit home                                 │ Add to whiteboard                              │
-│ Apps ⁴ │ Work │ Own words │ Coffee │ Sleep │                                                │
-```
+Desktop: the same centred phone as mobile, not a wider layout — decided, Raman, 2026-09-27 (DECISIONS.md): the mockup he approved is one phone at every width, and a two-pane layout was never asked for.
 
 ### 7.7 The references
 Citizen Sleeper: the bar that shrinks with the founder's condition, the die mark on any stamp the engine rolled (odds are never shown), portraits, and rings as progress clocks. Cultist Simulator: draining rings, papers that yellow, and expired things that turn over. Papers, Please: forms on the Papers tray, the Documents folder, and the ledger card at dawn. Pentiment: Today as time spent, with typography as the art. Suzerain: people who each want something, whose consequences land later, and the dossier. 80 Days: Ahead read as an itinerary. None of it uses three.js.

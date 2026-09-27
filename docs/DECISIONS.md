@@ -113,6 +113,10 @@ Watches and slots are gone (`docs/GAME_SCREEN.md` §14 milestone 1, replacing "F
 
 **Left undone, deliberately:** meetings (above); the vendor-payment and customer ladders (need `Product`/`Phases` and named users, milestone 4); the content lint (`validate` rejecting "should"/"better"/… in searchable text, milestone 5's own item); doomscroll's flavour lines are wired but `content/common/lines.jsonl` only has one per feed app; `Blocking` is stored on every message but nothing yet reads it (no mechanism depends on a blocking ask being open); the classic view's per-message Reply… form is a single text input with a fixed "Give it" (no length selector), since the milestone brief asked for minimal, not full parity with the async API.
 
+## 2026-09-27 — Spend the Day, milestone 3: the screen itself
+
+**Desktop stays the same centred phone as mobile — no two-pane layout with home and the open app side by side.** Raman approved the mockup and said so directly ("these screens look way better," no request for a wider one); `game.css`'s own header comment already said as much, but it was never written down here or reflected in `GAME_SCREEN.md` §7.2/§7.6, so the mockup and the spec quietly disagreed. Recorded now rather than building a second layout nobody asked for; revisit if a later desktop-specific request actually comes in.
+
 ## Open
 
 - Should plugins' LLM tools be able to inject text into the narrator's context (a "mentor" plugin)? Powerful; blurs "the game never tells you what to do".
